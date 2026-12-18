@@ -322,7 +322,7 @@ mod tests {
     use ring::signature::{EcdsaKeyPair, KeyPair as _, ECDSA_P256_SHA256_ASN1_SIGNING};
 
     /// Self-signed CA cert + matching PKCS8 key, generated the same way
-    /// `rcgen::KeyPair::generate()` does in `enroll.rs` — this is a
+    /// `enroll.rs` generates the agent key (ECDSA P-256) — this is a
     /// cross-language compatibility test, not just a Rust-internal one:
     /// `canonical_payload`'s field order/shape must match what
     /// `lib/runtime-security/ai-shield/ca-signer.ts`'s
@@ -330,7 +330,8 @@ mod tests {
     /// real shield would fail verification here while passing in CI by
     /// accident (e.g. if both sides independently drifted the same way).
     fn make_test_ca() -> (String, EcdsaKeyPair, Vec<u8>) {
-        let kp = rcgen::KeyPair::generate().expect("generate CA key");
+        let kp =
+            rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("generate CA key");
         let mut params = rcgen::CertificateParams::default();
         let mut dn = rcgen::DistinguishedName::new();
         dn.push(rcgen::DnType::CommonName, "test-ca");

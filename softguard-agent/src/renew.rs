@@ -106,7 +106,8 @@ pub fn spawn(config: Config, identity_slot: Arc<ArcSwap<Identity>>, shipper: Shi
 
 async fn renew_once(config: &Config, current: &Identity) -> Result<Identity> {
     // Build the CSR.
-    let kp = KeyPair::generate().context("generating renewal keypair")?;
+    let kp = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .context("generating renewal keypair")?;
     let key_pem = kp.serialize_pem();
     let mut params = CertificateParams::default();
     let mut dn = DistinguishedName::new();

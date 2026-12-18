@@ -99,7 +99,8 @@ fn try_load(state_dir: &Path) -> Result<Option<Identity>> {
 }
 
 async fn enroll(config: &Config, token: &str) -> Result<Identity> {
-    let kp = KeyPair::generate().context("generating ECDSA keypair")?;
+    let kp = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .context("generating ECDSA keypair")?;
     let key_pem = kp.serialize_pem();
 
     let mut params = CertificateParams::default();
