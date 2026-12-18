@@ -64,6 +64,8 @@ docker run -d --name softguard-agent --restart unless-stopped \
   --privileged --pid=host \
   -v /sys/kernel/btf:/sys/kernel/btf:ro \
   -v /sys/fs/bpf:/sys/fs/bpf \
+  -v /sys/kernel/tracing:/sys/kernel/tracing \
+  -v /sys/kernel/debug:/sys/kernel/debug \
   -v /proc:/host/proc:ro \
   -v softguard-state:/var/lib/softguard \
   -e SOFTGUARD_INGEST_URL="https://<your-ingest-host>/ingest" \
@@ -74,7 +76,8 @@ docker run -d --name softguard-agent --restart unless-stopped \
 ```
 
 The `softguard-state` volume keeps the agent's certificate, so restarts
-don't enroll again.
+don't enroll again. The two `/sys/kernel` tracing mounts are required:
+without them the agent exits at start with `tracefs not found`.
 
 ### systemd (no container runtime)
 
