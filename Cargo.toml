@@ -14,15 +14,14 @@ resolver = "2"
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.98"
 license = "Apache-2.0"
 repository = "https://github.com/softguardhq/agent"
 
 [workspace.dependencies]
 softguard-agent-common = { path = "softguard-agent-common" }
 
-aya = "0.13"
-aya-log = "0.2"
+aya = "0.16"
 
 tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-manual-roots"] }
