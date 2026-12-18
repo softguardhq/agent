@@ -1,0 +1,7 @@
+# Kernels we ship BTF for on Amazon Linux 2. Amazon Linux 2 is the
+# canonical "BTF missing" distro this fallback was built for.
+#
+# Examples:
+# 5.10.205-195.804.amzn2.x86_64
+# 5.10.220-209.869.amzn2.x86_64
+# 5.10.230-223.885.amzn2.x86_64

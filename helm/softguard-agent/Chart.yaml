@@ -1,0 +1,21 @@
+apiVersion: v2
+name: softguard-agent
+description: SoftGuard Runtime Security agent — kernel-level eBPF observer deployed as a DaemonSet.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/softguardhq/agent
+sources:
+  - https://github.com/softguardhq/agent
+maintainers:
+  - name: SoftGuard
+    url: https://github.com/softguardhq
+keywords:
+  - runtime-security
+  - ebpf
+  - aya
+  - daemonset
+  - observability
+# DaemonSets with narrow capabilities + hostPath volumes are supported
+# from 1.24; earlier versions use deprecated `PodSecurityPolicy` defaults.
+kubeVersion: ">=1.24.0-0"

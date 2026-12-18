@@ -1,0 +1,47 @@
+name: shields
+
+# End-to-end tests for the userspace shields against real runtimes.
+on:
+  push:
+    branches: [main]
+    paths: ['shields/**', '.github/workflows/shields.yml']
+  pull_request:
+    paths: ['shields/**', '.github/workflows/shields.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  jvm-shield:
+    name: JVM shield build + e2e
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Build shield-agent.jar (checksum-verified dependencies)
+        run: ./build.sh
+        working-directory: shields/jvm
+      - name: End-to-end test against a real JVM
+        run: ./test.sh
+        working-directory: shields/jvm
+
+  php-shield:
+    name: PHP shield (CLI) e2e
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: End-to-end test against a real PHP + uopz container
+        run: ./test.sh
+        working-directory: shields/php
+
+  php-shield-fpm:
+    name: PHP shield (FPM + nginx) e2e
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: End-to-end test against real PHP-FPM + nginx
+        run: ./test-fpm.sh
+        working-directory: shields/php/fpm

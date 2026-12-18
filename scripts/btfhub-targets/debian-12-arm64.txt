@@ -1,0 +1,20 @@
+# Kernels we ship BTF for on Debian 12 (Bookworm) — arm64 nodes.
+# Debian ships BTF in modern kernels; this file is useful for older
+# HWE or backport kernels that pre-date BTF inclusion.
+#
+# On Debian/Ubuntu, `uname -r` is architecture-agnostic, so this file
+# applies to arm64 nodes by virtue of being picked up when ARCH=arm64.
+# The shared debian-12.txt fallback (if it exists) also works here.
+#
+# Format: one kernel string per line (no `.btf` extension).
+# Lines beginning with `#` are ignored.
+#
+# To find what's available in btfhub-archive, browse:
+#   https://github.com/aquasecurity/btfhub-archive/tree/main/debian/12/arm64
+#
+# Common Debian 12 arm64 kernel strings (uncomment what your fleet runs):
+# 6.1.0-9-arm64
+# 6.1.0-12-arm64
+# 6.1.0-17-arm64
+# 6.1.0-21-arm64
+# 6.1.0-25-arm64

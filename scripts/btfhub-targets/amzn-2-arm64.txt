@@ -1,0 +1,20 @@
+# Kernels we ship BTF for on Amazon Linux 2 — aarch64 (arm64) nodes.
+# Amazon Linux 2 embeds the architecture in `uname -r`, so arm64 and
+# x86_64 kernels have different strings and need separate list files.
+#
+# Format: one kernel string per line (no `.btf` extension).
+# Lines beginning with `#` are ignored.
+#
+# To find what's available in btfhub-archive, browse:
+#   https://github.com/aquasecurity/btfhub-archive/tree/main/amzn/2/arm64
+#
+# Common Graviton / AL2 arm64 kernel strings (uncomment what your fleet runs):
+# 5.10.68-62.173.amzn2.aarch64
+# 5.10.102-99.473.amzn2.aarch64
+# 5.10.144-137.522.amzn2.aarch64
+# 5.10.162-141.675.amzn2.aarch64
+# 5.10.178-162.673.amzn2.aarch64
+# 5.10.196-186.748.amzn2.aarch64
+# 5.10.205-195.804.amzn2.aarch64
+# 5.10.220-209.869.amzn2.aarch64
+# 5.10.230-223.885.amzn2.aarch64

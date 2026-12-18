@@ -1,0 +1,19 @@
+[package]
+name = "softguard-agent-common"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# Compiled into both the userspace binary (Apache-2.0) and the eBPF
+# program (MIT OR GPL-2.0-only), so it is licensed to fit both.
+license = "MIT OR Apache-2.0"
+repository.workspace = true
+description = "Shared event structs (no_std) for the SoftGuard runtime-security agent."
+
+[features]
+default = []
+# The userspace crate enables this to get serde derives. The BPF kernel
+# crate stays pure `no_std` with no serde.
+user = ["dep:serde"]
+
+[dependencies]
+serde = { version = "1", default-features = false, features = ["derive"], optional = true }

@@ -1,0 +1,164 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "softguard-agent.fullname" . }}
+  labels:
+    {{- include "softguard-agent.labels" . | nindent 4 }}
+spec:
+  updateStrategy:
+    {{- toYaml .Values.updateStrategy | nindent 4 }}
+  selector:
+    matchLabels:
+      {{- include "softguard-agent.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "softguard-agent.labels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "softguard-agent.serviceAccountName" . }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      hostPID: {{ .Values.hostPID }}
+      hostNetwork: {{ .Values.hostNetwork }}
+      dnsPolicy: {{ if .Values.hostNetwork }}ClusterFirstWithHostNet{{ else }}ClusterFirst{{ end }}
+      terminationGracePeriodSeconds: 15
+
+      nodeSelector:
+        {{- toYaml .Values.nodeSelector | nindent 8 }}
+
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+
+      containers:
+        - name: agent
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          env:
+            # Auto-tag the agent with the node name so runtime_agents
+            # rows carry a stable, human-readable identity.
+            - name: SOFTGUARD_AGENT_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: SOFTGUARD_AGENT_NODE_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+            - name: SOFTGUARD_INGEST_URL
+              value: {{ required "ingest.url is required — see values.yaml" .Values.ingest.url | quote }}
+            - name: SOFTGUARD_TENANT_ID
+              value: {{ required "ingest.tenantId is required — see values.yaml" .Values.ingest.tenantId | quote }}
+            - name: SOFTGUARD_INGEST_BEARER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "softguard-agent.secretName" . }}
+                  key: {{ include "softguard-agent.secretKey" . }}
+            - name: SOFTGUARD_EBPF_OBJECT
+              value: {{ .Values.agent.ebpfObjectPath | quote }}
+            - name: SOFTGUARD_BATCH_MAX_EVENTS
+              value: {{ .Values.ingest.batchMaxEvents | quote }}
+            - name: SOFTGUARD_BATCH_MAX_MS
+              value: {{ .Values.ingest.batchMaxMs | quote }}
+            - name: SOFTGUARD_INGEST_INSECURE
+              value: {{ .Values.ingest.insecure | quote }}
+            {{- if .Values.volumes.cri.enabled }}
+            - name: SOFTGUARD_CRI_STATE_DIR
+              value: {{ .Values.volumes.cri.stateDir | quote }}
+            {{- end }}
+            {{- if .Values.volumes.state.enabled }}
+            - name: SOFTGUARD_STATE_DIR
+              value: /var/lib/softguard
+            {{- end }}
+            - name: RUST_LOG
+              value: {{ .Values.agent.logLevel | quote }}
+            {{- with .Values.agent.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            {{- if .Values.volumes.kernelDebug.enabled }}
+            - name: sys-kernel-debug
+              mountPath: {{ .Values.volumes.kernelDebug.path }}
+              readOnly: true
+            {{- end }}
+            {{- if .Values.volumes.bpfFs.enabled }}
+            - name: sys-fs-bpf
+              mountPath: {{ .Values.volumes.bpfFs.path }}
+              # mountPropagation: Bidirectional so pinned maps survive
+              # restarts of this DaemonSet pod.
+              mountPropagation: Bidirectional
+            {{- end }}
+            {{- if .Values.volumes.procHost.enabled }}
+            - name: proc-host
+              mountPath: /host/proc
+              readOnly: true
+            {{- end }}
+            {{- if .Values.volumes.cri.enabled }}
+            - name: cri-state
+              mountPath: {{ .Values.volumes.cri.stateDir }}
+              readOnly: true
+            {{- end }}
+            {{- if .Values.volumes.state.enabled }}
+            - name: agent-state
+              mountPath: /var/lib/softguard
+            {{- end }}
+
+      volumes:
+        {{- if .Values.volumes.kernelDebug.enabled }}
+        - name: sys-kernel-debug
+          hostPath:
+            path: {{ .Values.volumes.kernelDebug.path }}
+            type: Directory
+        {{- end }}
+        {{- if .Values.volumes.bpfFs.enabled }}
+        - name: sys-fs-bpf
+          hostPath:
+            path: {{ .Values.volumes.bpfFs.path }}
+            type: DirectoryOrCreate
+        {{- end }}
+        {{- if .Values.volumes.procHost.enabled }}
+        - name: proc-host
+          hostPath:
+            path: {{ .Values.volumes.procHost.path }}
+            type: Directory
+        {{- end }}
+        {{- if .Values.volumes.cri.enabled }}
+        - name: cri-state
+          hostPath:
+            path: {{ .Values.volumes.cri.stateDir }}
+            type: Directory
+        {{- end }}
+        {{- if .Values.volumes.state.enabled }}
+        - name: agent-state
+          hostPath:
+            path: {{ .Values.volumes.state.path }}
+            type: DirectoryOrCreate
+        {{- end }}

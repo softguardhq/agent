@@ -1,0 +1,189 @@
+name: release
+
+# Builds and publishes a release when a version tag (v1.2.3) is pushed:
+#   ghcr.io/softguardhq/agent:<version>                  multi-arch image, SBOM + provenance + attestation
+#   oci://ghcr.io/softguardhq/charts/softguard-agent     Helm chart, same version
+#
+# Each architecture builds on a native runner (the eBPF stage compiles with
+# Rust nightly; under QEMU that takes hours), then a merge job joins the two
+# digests into one tag. A published version is never overwritten.
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to build, e.g. 0.1.0 (must match helm/softguard-agent/Chart.yaml)'
+        required: true
+        type: string
+      push:
+        description: 'Publish to ghcr.io (otherwise build only)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      push: ${{ steps.v.outputs.push }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - id: v
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUSH: ${{ inputs.push }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [[ "$EVENT" == "push" ]]; then VERSION="${REF_NAME#v}"; PUSH=true; else VERSION="$INPUT_VERSION"; PUSH="$INPUT_PUSH"; fi
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "version must look like 0.1.0, got '$VERSION'"; exit 1; }
+          app=$(sed -n 's/^appVersion: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' helm/softguard-agent/Chart.yaml)
+          ver=$(sed -n 's/^version: *\(.*\)$/\1/p' helm/softguard-agent/Chart.yaml)
+          crate=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          [[ "$app" == "$VERSION" && "$ver" == "$VERSION" && "$crate" == "$VERSION" ]] || {
+            echo "Chart.yaml version=$ver appVersion=$app, Cargo.toml version=$crate; bump all to $VERSION first"; exit 1; }
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "push=$PUSH" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    env:
+      PUSH: ${{ needs.check.outputs.push }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Log in to GHCR
+        if: ${{ env.PUSH == 'true' }}
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build ${{ matrix.platform }}
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          platforms: ${{ matrix.platform }}
+          labels: |
+            org.opencontainers.image.title=softguard-agent
+            org.opencontainers.image.version=${{ needs.check.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=https://github.com/softguardhq/agent
+            org.opencontainers.image.licenses=Apache-2.0 AND (MIT OR GPL-2.0-only)
+            org.opencontainers.image.description=SoftGuard runtime security agent (eBPF)
+          # Push by digest only; the publish job applies the version tag.
+          outputs: ${{ env.PUSH == 'true' && 'type=image,name=ghcr.io/softguardhq/agent,push-by-digest=true,name-canonical=true,push=true' || 'type=cacheonly' }}
+          provenance: ${{ env.PUSH == 'true' && 'mode=max' || 'false' }}
+          sbom: ${{ env.PUSH == 'true' }}
+          cache-from: type=gha,scope=agent-${{ matrix.runner }}
+          cache-to: type=gha,mode=max,scope=agent-${{ matrix.runner }}
+      - name: Record digest
+        if: ${{ env.PUSH == 'true' }}
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${DIGEST#sha256:}"
+          echo "PLATFORM_PAIR=${PLATFORM//\//-}" >> "$GITHUB_ENV"
+      - name: Upload digest
+        if: ${{ env.PUSH == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: digest-${{ env.PLATFORM_PAIR }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    if: ${{ needs.check.outputs.push == 'true' }}
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      IMAGE: ghcr.io/softguardhq/agent
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: /tmp/digests
+          pattern: digest-*
+          merge-multiple: true
+      # QEMU so the smoke test can run the arm64 image on this amd64 runner.
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create multi-arch tag
+        working-directory: /tmp/digests
+        run: |
+          # Never overwrite a published version: users pin to it. If the tag
+          # already exists (a re-run after a later step failed), keep it.
+          if docker buildx imagetools inspect "$IMAGE:$VERSION" >/dev/null 2>&1; then
+            echo "::notice::$IMAGE:$VERSION already exists; keeping it"
+          else
+            docker buildx imagetools create -t "$IMAGE:$VERSION" $(printf "$IMAGE@sha256:%s " *)
+          fi
+      - name: Smoke test both architectures
+        run: |
+          # No kernel access on a runner: check the binary and eBPF object are present and the binary runs.
+          for p in linux/amd64 linux/arm64; do
+            docker run --rm --platform "$p" --entrypoint sh "$IMAGE:$VERSION" -c \
+              'test -s /usr/lib/softguard-agent/softguard-agent-ebpf && test -x /usr/local/bin/softguard-agent && echo "$(uname -m) ok"'
+          done
+      - name: Read manifest digest
+        id: digest
+        run: |
+          d=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "digest=$d" >> "$GITHUB_OUTPUT"
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/softguardhq/agent
+          subject-digest: ${{ steps.digest.outputs.digest }}
+          push-to-registry: true
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+      - name: Publish Helm chart
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          echo "$TOKEN" | helm registry login ghcr.io -u "$ACTOR" --password-stdin
+          helm lint helm/softguard-agent --set ingest.url=https://x/ingest --set ingest.tenantId=x --set ingest.bearerToken=x
+          if helm show chart oci://ghcr.io/softguardhq/charts/softguard-agent --version "$VERSION" >/dev/null 2>&1; then
+            echo "::notice::chart $VERSION already published; not overwriting"; exit 0
+          fi
+          helm package helm/softguard-agent --destination /tmp/chart
+          helm push "/tmp/chart/softguard-agent-$VERSION.tgz" oci://ghcr.io/softguardhq/charts

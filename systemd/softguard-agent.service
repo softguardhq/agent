@@ -1,0 +1,30 @@
+[Unit]
+Description=SoftGuard Runtime Security agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/softguard-agent
+EnvironmentFile=-/etc/softguard/agent.env
+
+# Minimum required capabilities for eBPF + tracing.
+AmbientCapabilities=CAP_BPF CAP_PERFMON CAP_SYS_ADMIN CAP_SYS_RESOURCE CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_SYS_ADMIN CAP_SYS_RESOURCE CAP_NET_ADMIN
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/sys/fs/bpf
+# Agent identity (key + certificate). ProtectSystem=strict would
+# otherwise make /var/lib read-only and enrollment could not save it.
+StateDirectory=softguard
+StateDirectoryMode=0700
+PrivateTmp=true
+
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,120 @@
+//! Translation: kernel event structs → OCSF-shaped JSON the ingest
+//! service expects. Mirrors `services/runtime-ingest/src/ocsf.rs` in the
+//! main repo. When that schema widens, update both sides.
+
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use serde_json::Value;
+
+#[derive(Debug, Serialize)]
+pub struct IngestBatch {
+    pub agent_name: String,
+    pub agent_hostname: Option<String>,
+    pub agent_version: Option<String>,
+    pub kernel_version: Option<String>,
+    pub events: Vec<IngestEvent>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct IngestEvent {
+    pub time: DateTime<Utc>,
+    pub event_type: &'static str,
+    pub ocsf_class_uid: i32,
+    pub ocsf_activity_id: Option<i32>,
+    pub action: Option<String>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process: Option<ProcessCtx>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<UserCtx>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container: Option<ContainerCtx>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<NetworkCtx>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<FileCtx>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub privilege_change: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+}
+
+#[derive(Debug, Serialize, Default)]
+pub struct ProcessCtx {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_pid: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub args: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+}
+
+#[derive(Debug, Serialize, Default)]
+pub struct UserCtx {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uid: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gid: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Serialize, Default)]
+pub struct ContainerCtx {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pod_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pod_namespace: Option<String>,
+}
+
+#[derive(Debug, Serialize, Default)]
+pub struct NetworkCtx {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination_ip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination_port: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_ip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_port: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+}
+
+#[derive(Debug, Serialize, Default)]
+pub struct FileCtx {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flags: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// OCSF class_uid constants — keep aligned with schema.ocsf.io.
+// ---------------------------------------------------------------------------
+
+pub const CLASS_PROCESS_ACTIVITY: i32 = 1007;
+pub const CLASS_NETWORK_ACTIVITY: i32 = 4001;
+pub const CLASS_FILE_ACTIVITY: i32 = 1001;
+pub const CLASS_AUTHENTICATION: i32 = 3002;
+
+pub fn cstring_from_bytes(buf: &[u8]) -> Option<String> {
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    if end == 0 {
+        None
+    } else {
+        Some(String::from_utf8_lossy(&buf[..end]).into_owned())
+    }
+}

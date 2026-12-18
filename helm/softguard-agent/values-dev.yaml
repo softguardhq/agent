@@ -1,0 +1,40 @@
+# values-dev.yaml
+#
+# Overrides for running the agent in a local kind cluster against the
+# compose-based ingest service on the developer's laptop.
+#
+# Use with:
+#   helm upgrade --install softguard-agent ./helm/softguard-agent \
+#     -f ./helm/softguard-agent/values-dev.yaml
+#
+# Assumes the kind control-plane container can reach the host's
+# ingest at host.docker.internal:8443 (Docker Desktop) or the
+# docker-gateway IP on Linux.
+
+image:
+  repository: softguard/agent
+  tag: latest
+  pullPolicy: IfNotPresent
+
+ingest:
+  url: https://host.docker.internal:8443/ingest
+  tenantId: "00000000-0000-0000-0000-000000000001"
+  bearerToken: "dev-ingest-token"
+  insecure: true
+  batchMaxMs: 500
+
+agent:
+  logLevel: "info,softguard_agent=debug"
+
+# Schedule on control-plane node too (kind's default node is tainted).
+tolerations:
+  - operator: Exists
+    effect: NoSchedule
+
+resources:
+  requests:
+    cpu: 25m
+    memory: 64Mi
+  limits:
+    cpu: 250m
+    memory: 256Mi

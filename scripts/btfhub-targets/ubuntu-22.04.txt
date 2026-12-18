@@ -1,0 +1,11 @@
+# Kernels we ship BTF for on Ubuntu 22.04. Add specific releases that
+# show up in customer fleets; check `uname -r` on a target host.
+#
+# Format: one kernel string per line, no `.btf` extension. Lines beginning
+# with `#` are ignored.
+#
+# Examples (uncomment + extend to grow the bundle):
+# 5.15.0-79-generic
+# 5.15.0-91-generic
+# 5.15.0-100-generic
+# 5.15.0-117-generic

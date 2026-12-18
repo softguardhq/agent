@@ -1,0 +1,38 @@
+SoftGuard Runtime Security agent installed.
+
+Release:    {{ .Release.Name }}
+Namespace:  {{ .Release.Namespace }}
+Image:      {{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}
+
+── Verify ─────────────────────────────────────────────────────────────────────
+
+  kubectl -n {{ .Release.Namespace }} rollout status ds/{{ include "softguard-agent.fullname" . }}
+  kubectl -n {{ .Release.Namespace }} logs -f -l app.kubernetes.io/name={{ include "softguard-agent.name" . }} --tail=200
+
+Look for "BPF programs loaded and ring buffer streaming" in the logs — that's
+the happy-path startup line.
+
+── In the SoftGuard UI ───────────────────────────────────────────────────────
+
+  Runtime Security → Agents        — each node should show up within ~1 min
+  Runtime Security → Overview      — events-per-hour sparkline should populate
+  Runtime Security → Alerts        — anything the detection engine flags
+
+── Kernel support ────────────────────────────────────────────────────────────
+
+  5.8+   fully supported
+  5.4–5.7 tracepoints attach; fentry paths skipped with a warning
+  <5.4   unsupported
+
+Nodes tagged `kubernetes.io/os=windows` are automatically skipped via the
+nodeSelector.
+
+── Troubleshooting ───────────────────────────────────────────────────────────
+
+  BPF load failures:    check the node kernel version is supported
+  No events in UI:      verify ingest.url is reachable from pods and the
+                        bearer token matches the ingest service's
+                        INGEST_DEV_BEARER_TOKEN
+  Permission denied:    ensure kernel has CONFIG_BPF=y and /sys/kernel/btf
+                        is accessible — the DaemonSet needs CAP_BPF,
+                        CAP_PERFMON, CAP_SYS_ADMIN

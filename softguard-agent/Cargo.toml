@@ -1,0 +1,62 @@
+[package]
+name = "softguard-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "SoftGuard Runtime Security — eBPF agent (userspace loader + HTTPS shipper)."
+
+[[bin]]
+name = "softguard-agent"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+aya.workspace = true
+
+[dependencies]
+softguard-agent-common = { workspace = true, features = ["user"] }
+
+tokio.workspace = true
+reqwest.workspace = true
+
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+bytes.workspace = true
+
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+anyhow.workspace = true
+thiserror.workspace = true
+
+# Enrollment (commit 10c): generates the agent's keypair + CSR on first boot.
+rcgen = { version = "0.13", default-features = false, features = ["pem", "crypto", "ring"] }
+
+# Cert auto-renewal (commit Q): hot-swap the shipper's HTTPS client when
+# the agent rotates its mTLS identity without restarting.
+arc-swap = "1"
+# Renewal needs to parse the cert's not_after to schedule the next attempt.
+x509-parser = "0.16"
+pem = "3"
+
+# Shield-sync mode (shields/README.md):
+# verifies each userspace shield's ECDSA signature against the tenant CA
+# cert before trusting it — defense in depth beyond the mTLS transport.
+ring = "0.17"
+base64 = "0.22"
+
+# Soft response actions: tracking action ids.
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# Webhook SSRF validation: scheme + IP range checks before dispatching.
+# reqwest already depends on url 2.x, so cargo deduplicates the crate.
+url = "2"
+
+# Soft response actions: SIGTERM to a pid for the userspace kill action.
+[target.'cfg(target_os = "linux")'.dependencies.libc]
+version = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

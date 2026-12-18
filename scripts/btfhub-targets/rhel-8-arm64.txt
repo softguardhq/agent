@@ -1,0 +1,16 @@
+# Kernels we ship BTF for on RHEL 8 — aarch64 (arm64) nodes.
+# RHEL ≤ 8.4 strips BTF from shipped kernels; 8.5+ includes it.
+# This list is only needed for pre-8.5 nodes.
+#
+# Format: one kernel string per line (no `.btf` extension).
+# Lines beginning with `#` are ignored.
+#
+# To find what's available in btfhub-archive, browse:
+#   https://github.com/aquasecurity/btfhub-archive/tree/main/rhel/8/arm64
+#
+# Common RHEL 8 arm64 kernel strings (uncomment what your fleet runs):
+# 4.18.0-240.el8.aarch64
+# 4.18.0-305.el8.aarch64
+# 4.18.0-348.el8.aarch64
+# 4.18.0-372.32.1.el8_6.aarch64
+# 4.18.0-425.3.1.el8.aarch64

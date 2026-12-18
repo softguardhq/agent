@@ -1,0 +1,183 @@
+# -----------------------------------------------------------------------------
+# Image
+# -----------------------------------------------------------------------------
+image:
+  repository: ghcr.io/softguardhq/agent
+  # Overrides Chart.appVersion when set.
+  tag: ""
+  pullPolicy: IfNotPresent
+  pullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+# -----------------------------------------------------------------------------
+# Ingest — where the agent ships events
+# -----------------------------------------------------------------------------
+ingest:
+  # Full URL of the ingestion service, including path. REQUIRED.
+  # Example: https://ingest.example.com/ingest
+  url: ""
+
+  # Tenant UUID the agent should tag its events with. REQUIRED until mTLS
+  # lands (at which point the cert Subject becomes the tenant source of
+  # truth and this value is ignored).
+  tenantId: ""
+
+  # Dev-mode bearer token. Either:
+  #   a) set `bearerToken` directly (chart will generate a Secret), OR
+  #   b) set `existingSecret` (+ `existingSecretKey` if not "token") to
+  #      reference a pre-created Secret.
+  bearerToken: ""
+  existingSecret: ""
+  existingSecretKey: "token"
+
+  # Skip TLS verification. Only enable when you know what you're doing —
+  # e.g. hitting a self-signed dev ingest from a kind cluster.
+  insecure: false
+
+  # Batching knobs — the agent flushes whichever trips first.
+  batchMaxEvents: 500
+  batchMaxMs: 1000
+
+# -----------------------------------------------------------------------------
+# Agent runtime behaviour
+# -----------------------------------------------------------------------------
+agent:
+  # Path inside the container to the compiled BPF object file. The image
+  # installs it here by default; override only if you rebuilt with a
+  # different layout.
+  ebpfObjectPath: /usr/lib/softguard-agent/softguard-agent-ebpf
+
+  # RUST_LOG filter. Examples:
+  #   "info"                                 — info for every crate
+  #   "warn,softguard_agent=debug"           — debug only for the agent
+  logLevel: "info,softguard_agent=debug"
+
+  # Additional env vars, e.g. proxy config.
+  extraEnv: []
+  # - name: HTTPS_PROXY
+  #   value: http://proxy.internal:3128
+
+# -----------------------------------------------------------------------------
+# DaemonSet scheduling + identity
+# -----------------------------------------------------------------------------
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+# eBPF agents are system-critical. `system-node-critical` keeps the
+# DaemonSet alive under resource pressure.
+priorityClassName: system-node-critical
+
+# hostPID is required — the agent reads real host PIDs from kernel events.
+hostPID: true
+
+# hostNetwork is NOT required for event shipping (agent makes outbound
+# HTTPS). Enable only if you need to observe node-level sockets directly.
+hostNetwork: false
+
+# Linux-only. amd64 + arm64 both supported.
+nodeSelector:
+  kubernetes.io/os: linux
+
+# Run everywhere by default — masters, control-plane, tainted workload
+# nodes. Narrow this in production if you don't want to monitor e.g. CI
+# node pools.
+tolerations:
+  - operator: Exists
+    effect: NoSchedule
+  - operator: Exists
+    effect: NoExecute
+
+affinity: {}
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
+
+updateStrategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxUnavailable: "10%"
+
+# -----------------------------------------------------------------------------
+# Container security context
+# -----------------------------------------------------------------------------
+# privileged: true is required — Kubernetes only allows Bidirectional mount
+# propagation (needed so pinned BPF maps on /sys/fs/bpf survive pod restarts)
+# in privileged containers, regardless of capability grants. The capability
+# list is kept for documentation: CAP_BPF + CAP_PERFMON are the fine-grained
+# BPF caps (kernel ≥5.8); SYS_ADMIN is the older fallback. SYS_RESOURCE
+# lifts locked-memory rlimits. NET_ADMIN is needed for network kprobes.
+securityContext:
+  privileged: true
+  runAsUser: 0
+  runAsNonRoot: false
+  allowPrivilegeEscalation: true
+  readOnlyRootFilesystem: false
+  capabilities:
+    add:
+      - BPF
+      - PERFMON
+      - SYS_ADMIN
+      - SYS_RESOURCE
+      - NET_ADMIN
+    drop:
+      - ALL
+
+podSecurityContext: {}
+podAnnotations: {}
+podLabels: {}
+
+# -----------------------------------------------------------------------------
+# Host mounts
+# -----------------------------------------------------------------------------
+volumes:
+  # Read-only. Needed for BPF tracing utilities that inspect
+  # /sys/kernel/debug/tracing.
+  kernelDebug:
+    enabled: true
+    path: /sys/kernel/debug
+
+  # Read/write — pinned BPF maps live here across agent restarts.
+  bpfFs:
+    enabled: true
+    path: /sys/fs/bpf
+
+  # Host /proc mount — gives the agent access to the real host PIDs for
+  # /proc/<pid>/cgroup enrichment. Mounted at /host/proc inside the
+  # container so it doesn't shadow the container's own /proc.
+  procHost:
+    enabled: true
+    path: /proc
+
+  # CRI enrichment: pod / image / namespace labels for every container the
+  # agent observes.
+  #
+  # v1 reads the OCI bundle config that the CRI shim has already written to
+  # disk — no gRPC dependency. Containerd's standard path on K8s nodes is
+  # `/run/containerd/io.containerd.runtime.v2.task`. Each container has a
+  # `<namespace>/<container_id>/config.json` whose `annotations` map carries
+  # `io.kubernetes.pod.name|.namespace`, `io.kubernetes.container.name`, and
+  # `io.kubernetes.cri.image-name`.
+  #
+  # Disabled by default so the agent still works on hosts without
+  # containerd (the bare container id ships through unchanged).
+  cri:
+    enabled: false
+    # Containerd task root. Override for CRI-O (`/run/crio/runc`) or other
+    # runtimes that follow the same layout.
+    stateDir: /run/containerd/io.containerd.runtime.v2.task
+
+  # Agent identity (mTLS key + signed certificate from enrollment). Kept on
+  # the node so a pod restart reuses the certificate instead of spending
+  # another enrollment-token use. Disable only for throwaway clusters.
+  state:
+    enabled: true
+    path: /var/lib/softguard

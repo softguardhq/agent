@@ -1,0 +1,5 @@
+[toolchain]
+# Nightly is required for `-Zbuild-std=core` and the bpfel-unknown-none
+# target. Pin a specific nightly in production to keep builds reproducible.
+channel = "nightly"
+components = ["rust-src", "rustc-dev", "llvm-tools-preview"]

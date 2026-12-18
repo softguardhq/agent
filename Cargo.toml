@@ -1,0 +1,46 @@
+[workspace]
+members = [
+    "softguard-agent",
+    "softguard-agent-common",
+    "xtask",
+]
+default-members = ["softguard-agent"]
+resolver = "2"
+
+# `softguard-agent-ebpf` is intentionally NOT a workspace member — it
+# compiles for the `bpfel-unknown-none` target with its own toolchain
+# (nightly + -Zbuild-std=core). `cargo xtask build-ebpf` invokes it.
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0"
+repository = "https://github.com/softguardhq/agent"
+
+[workspace.dependencies]
+softguard-agent-common = { path = "softguard-agent-common" }
+
+aya = "0.13"
+aya-log = "0.2"
+
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-manual-roots"] }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+bytes = "1"
+
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+anyhow = "1"
+thiserror = "1"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+debug = false
+strip = "symbols"

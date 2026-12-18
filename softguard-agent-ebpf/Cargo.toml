@@ -1,0 +1,36 @@
+[package]
+name = "softguard-agent-ebpf"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR GPL-2.0-only"
+publish = false
+
+[[bin]]
+name = "softguard-agent-ebpf"
+path = "src/main.rs"
+
+[dependencies]
+aya-ebpf = { version = "0.1", default-features = false }
+aya-log-ebpf = { version = "0.1", default-features = false }
+softguard-agent-common = { path = "../softguard-agent-common" }
+
+[profile.dev]
+opt-level = 3
+debug = false
+panic = "abort"
+overflow-checks = false
+codegen-units = 1
+incremental = false
+
+[profile.release]
+opt-level = 3
+lto = true
+debug = false
+panic = "abort"
+overflow-checks = false
+codegen-units = 1
+incremental = false
+
+# Standalone workspace — excluded from the parent so its `bpfel-unknown-none`
+# target config doesn't contaminate the userspace build.
+[workspace]
