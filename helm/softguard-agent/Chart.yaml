@@ -2,8 +2,8 @@ apiVersion: v2
 name: softguard-agent
 description: SoftGuard Runtime Security agent — kernel-level eBPF observer deployed as a DaemonSet.
 type: application
-version: 0.1.1
-appVersion: "0.1.1"
+version: 0.2.0
+appVersion: "0.2.0"
 home: https://github.com/softguardhq/agent
 sources:
   - https://github.com/softguardhq/agent
