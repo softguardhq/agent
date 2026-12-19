@@ -14,14 +14,17 @@ mod actions;
 mod btf;
 mod config;
 mod cri;
+mod docker;
 mod enroll;
+mod lineage;
 mod ocsf;
 mod renew;
 mod shield_sync;
 mod shipper;
+mod workload;
 
 #[cfg(target_os = "linux")]
-mod enrichment;
+mod identity;
 #[cfg(target_os = "linux")]
 mod loader;
 

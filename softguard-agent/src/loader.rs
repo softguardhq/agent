@@ -5,14 +5,18 @@
 //!
 //! Attach failures short-circuit the agent: if we can't load `execve`
 //! we've got nothing useful to observe. Individual program failures for
-//! the secondary hooks (connect / openat / setuid) are logged but do not
-//! stop the agent.
+//! the secondary hooks (connect / openat / setuid / lineage) are logged but
+//! do not stop the agent.
+//!
+//! Lineage start-up order matters: tracepoint offsets go into `CONFIG` and
+//! every running process goes into `PROCS` before `task_newtask` attaches,
+//! so a child forked a moment later already finds its parent.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use anyhow::{Context, Result};
 use aya::{
-    maps::{HashMap as AyaHashMap, RingBuf},
+    maps::{Array as AyaArray, HashMap as AyaHashMap, RingBuf},
     programs::{KProbe, TracePoint},
     Ebpf,
 };
@@ -23,15 +27,16 @@ use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 use softguard_agent_common::{
-    ConnectEvent, ExecveEvent, OpenatEvent, SetuidEvent, KIND_CONNECT, KIND_EXECVE, KIND_OPENAT,
+    ConnectEvent, EventHeader, ExecveEvent, ExitEvent, OpenatEvent, SetuidEvent,
+    CFG_NEWTASK_FLAGS_OFF, CFG_NEWTASK_PID_OFF, KIND_CONNECT, KIND_EXECVE, KIND_EXIT, KIND_OPENAT,
     KIND_SETUID,
 };
 
 use crate::config::Config;
-use crate::enrichment;
+use crate::identity::{Exec, Identity};
 use crate::ocsf::{
-    cstring_from_bytes, ContainerCtx, FileCtx, IngestEvent, NetworkCtx, ProcessCtx, UserCtx,
-    CLASS_AUTHENTICATION, CLASS_FILE_ACTIVITY, CLASS_NETWORK_ACTIVITY, CLASS_PROCESS_ACTIVITY,
+    cstring_from_bytes, FileCtx, IngestEvent, NetworkCtx, UserCtx, CLASS_AUTHENTICATION,
+    CLASS_FILE_ACTIVITY, CLASS_NETWORK_ACTIVITY, CLASS_PROCESS_ACTIVITY,
 };
 use crate::shipper::Shipper;
 
@@ -93,6 +98,29 @@ pub async fn spawn(
         warn!(error = ?err, "attach sys_enter_setuid failed");
     }
 
+    // Lineage: offsets, then seed, then hooks.
+    let mut identity = Identity::new(config, cri);
+    match write_newtask_offsets(&mut ebpf) {
+        Ok(()) => {
+            match seed_procs(&mut ebpf, &mut identity) {
+                Ok(n) => info!(processes = n, "seeded process table"),
+                Err(err) => warn!(error = ?err, "seeding PROCS failed — lineage starts empty"),
+            }
+            if let Err(err) = attach_tracepoint(&mut ebpf, "task_newtask", "task", "task_newtask") {
+                warn!(error = ?err, "attach task_newtask failed — no kernel lineage");
+            }
+        }
+        Err(err) => warn!(error = ?err, "task_newtask format unreadable — no kernel lineage"),
+    }
+    if let Err(err) = attach_tracepoint(
+        &mut ebpf,
+        "sched_process_exit",
+        "sched",
+        "sched_process_exit",
+    ) {
+        warn!(error = ?err, "attach sched_process_exit failed");
+    }
+
     // Wire the ring buffer and spawn the consumer.
     let ring: RingBuf<_> = ebpf
         .take_map("EVENTS")
@@ -100,9 +128,8 @@ pub async fn spawn(
         .try_into()?;
     let async_fd = AsyncFd::new(ring).context("registering RingBuf with tokio")?;
 
-    let agent_name = config.agent_name.clone();
     let handle = tokio::spawn(async move {
-        consume_loop(async_fd, agent_name, shipper, cri).await;
+        consume_loop(async_fd, shipper, identity).await;
     });
 
     // The Ebpf instance owns every program and attachment link. Dropping it
@@ -190,9 +217,8 @@ fn populate_sensitive_paths(ebpf: &mut Ebpf) -> Result<()> {
 
 async fn consume_loop(
     mut async_fd: AsyncFd<RingBuf<aya::maps::MapData>>,
-    agent_name: String,
     shipper: Shipper,
-    cri: std::sync::Arc<crate::cri::CriEnricher>,
+    mut identity: Identity,
 ) {
     loop {
         let mut guard = match async_fd.readable_mut().await {
@@ -205,7 +231,7 @@ async fn consume_loop(
 
         let ring = guard.get_inner_mut();
         while let Some(entry) = ring.next() {
-            match decode(&entry, &agent_name, &cri) {
+            match decode(&entry, &mut identity) {
                 Ok(ev) => shipper.enqueue(ev).await,
                 Err(err) => warn!(error = ?err, bytes = entry.len(), "event decode failed"),
             }
@@ -214,23 +240,71 @@ async fn consume_loop(
     }
 }
 
-/// Compose a `ContainerCtx` from the cgroup-derived container id plus any
-/// pod / image / container-name metadata the CRI enricher could turn up.
-/// Returns `None` only when no container id is present at all — even a CRI
-/// miss surfaces the bare id so alerts still group by container.
-fn build_container_ctx(
-    container_id: Option<String>,
-    cri: &crate::cri::CriEnricher,
-) -> Option<ContainerCtx> {
-    let id = container_id?;
-    let meta = cri.lookup(&id).unwrap_or_default();
-    Some(ContainerCtx {
-        id: Some(id),
-        name: meta.container_name,
-        image: meta.image,
-        pod_name: meta.pod_name,
-        pod_namespace: meta.pod_namespace,
+/// Offsets of `pid` and `clone_flags` in `task/task_newtask`, read from the
+/// tracepoint's format file and handed to the kernel program.
+fn write_newtask_offsets(ebpf: &mut Ebpf) -> Result<()> {
+    let format = read_tracepoint_format("task", "task_newtask")?;
+    let pid = field_offset(&format, "pid").context("no pid field")?;
+    let flags = field_offset(&format, "clone_flags").context("no clone_flags field")?;
+    let mut cfg: AyaArray<_, u32> = AyaArray::try_from(
+        ebpf.map_mut("CONFIG")
+            .context("CONFIG map not present in BPF object")?,
+    )?;
+    cfg.set(CFG_NEWTASK_PID_OFF, &pid, 0)?;
+    cfg.set(CFG_NEWTASK_FLAGS_OFF, &flags, 0)?;
+    info!(pid, clone_flags = flags, "task_newtask offsets");
+    Ok(())
+}
+
+fn read_tracepoint_format(category: &str, name: &str) -> Result<String> {
+    for root in ["/sys/kernel/tracing", "/sys/kernel/debug/tracing"] {
+        if let Ok(s) = std::fs::read_to_string(format!("{root}/events/{category}/{name}/format")) {
+            return Ok(s);
+        }
+    }
+    anyhow::bail!("no format file for {category}/{name} under tracefs")
+}
+
+/// `field:<type> <name>;\toffset:<n>;` → n. Matches the name exactly, so
+/// `pid` does not match `common_pid`.
+pub fn field_offset(format: &str, field: &str) -> Option<u32> {
+    format.lines().find_map(|line| {
+        let decl = line.trim().strip_prefix("field:")?;
+        let (decl, rest) = decl.split_once(';')?;
+        let name = decl.split_whitespace().last()?.split('[').next()?;
+        if name != field {
+            return None;
+        }
+        rest.trim()
+            .strip_prefix("offset:")?
+            .split(';')
+            .next()?
+            .parse()
+            .ok()
     })
+}
+
+/// Copy every running process into the kernel `PROCS` map.
+fn seed_procs(ebpf: &mut Ebpf, identity: &mut Identity) -> Result<usize> {
+    // aya's userspace HashMap also opens LRU hash maps.
+    let mut procs: AyaHashMap<_, u32, [u8; 24]> = AyaHashMap::try_from(
+        ebpf.map_mut("PROCS")
+            .context("PROCS map not present in BPF object")?,
+    )?;
+    let seeded = identity.lineage.seed();
+    let mut n = 0;
+    for (tgid, ppid, start_ns, parent_start_ns) in seeded {
+        // Byte layout of softguard_agent_common::ProcInfo (repr C):
+        // start_ns u64, parent_start_ns u64, ppid u32, _pad u32.
+        let mut v = [0u8; 24];
+        v[..8].copy_from_slice(&start_ns.to_ne_bytes());
+        v[8..16].copy_from_slice(&parent_start_ns.to_ne_bytes());
+        v[16..20].copy_from_slice(&ppid.to_ne_bytes());
+        if procs.insert(&tgid, &v, 0).is_ok() {
+            n += 1;
+        }
+    }
+    Ok(n)
 }
 
 /// Reconstruct argv from an ExecveEvent's fixed-slot capture. Returns
@@ -257,156 +331,138 @@ fn assemble_argv(ev: &ExecveEvent) -> Option<Vec<String>> {
     }
 }
 
-fn decode(bytes: &[u8], _agent_name: &str, cri: &crate::cri::CriEnricher) -> Result<IngestEvent> {
+fn user_of(h: &EventHeader) -> Option<UserCtx> {
+    Some(UserCtx {
+        uid: Some(h.uid as i32),
+        gid: Some(h.gid as i32),
+        name: None,
+    })
+}
+
+/// An event with identity filled in and every type-specific part empty.
+fn base_event(
+    h: &EventHeader,
+    identity: &mut Identity,
+    exec: Option<Exec>,
+    event_type: &'static str,
+    class: i32,
+    activity: i32,
+    action: &str,
+) -> IngestEvent {
+    let id = identity.for_event(h, exec);
+    IngestEvent {
+        time: Utc::now(),
+        event_type,
+        ocsf_class_uid: class,
+        ocsf_activity_id: Some(activity),
+        action: Some(action.into()),
+        process: Some(id.process),
+        user: user_of(h),
+        container: id.container,
+        workload: Some(id.workload),
+        network: None,
+        file: None,
+        privilege_change: None,
+        metadata: None,
+    }
+}
+
+fn decode(bytes: &[u8], identity: &mut Identity) -> Result<IngestEvent> {
     if bytes.len() < 4 {
         anyhow::bail!("event smaller than kind discriminator");
     }
     let kind = u32::from_ne_bytes(bytes[..4].try_into()?);
 
-    let now = Utc::now();
     match kind {
         KIND_EXECVE => {
             let ev = read_event::<ExecveEvent>(bytes)?;
-            let pid = ev.header.pid as i32;
-            let enrich = enrichment::enrich(ev.header.pid);
-            Ok(IngestEvent {
-                time: now,
-                event_type: "process",
-                ocsf_class_uid: CLASS_PROCESS_ACTIVITY,
-                ocsf_activity_id: Some(1),
-                action: Some("execve".into()),
-                process: Some(ProcessCtx {
-                    pid: Some(pid),
-                    parent_pid: enrich.parent_pid,
-                    name: cstring_from_bytes(&ev.header.comm),
-                    binary: cstring_from_bytes(&ev.filename).or(enrich.exe),
-                    // Prefer the kernel-captured argv (fixed-slot, commit R)
-                    // because it reflects what was actually exec'd. Fall
-                    // back to /proc/<pid>/cmdline when the BPF capture
-                    // truncated past slot 15 — userspace sees the full
-                    // line via /proc.
-                    args: assemble_argv(&ev)
-                        .map(|v| json!(v))
-                        .or_else(|| enrich.cmdline.map(|v| json!(v))),
-                    cwd: enrich.cwd,
-                }),
-                user: Some(UserCtx {
-                    uid: Some(ev.header.uid as i32),
-                    gid: Some(ev.header.gid as i32),
-                    name: None,
-                }),
-                container: build_container_ctx(enrich.container_id, cri),
-                network: None,
-                file: None,
-                privilege_change: None,
-                metadata: None,
-            })
+            // Prefer the kernel-captured argv: it is what was actually
+            // exec'd. The lineage table falls back to /proc/<pid>/cmdline.
+            let exec = Exec {
+                binary: cstring_from_bytes(&ev.filename),
+                args: assemble_argv(&ev),
+            };
+            Ok(base_event(
+                &ev.header,
+                identity,
+                Some(exec),
+                "process",
+                CLASS_PROCESS_ACTIVITY,
+                1,
+                "execve",
+            ))
+        }
+        KIND_EXIT => {
+            let ev = read_event::<ExitEvent>(bytes)?;
+            let out = base_event(
+                &ev.header,
+                identity,
+                None,
+                "process",
+                CLASS_PROCESS_ACTIVITY,
+                2,
+                "exit",
+            );
+            identity.on_exit(ev.header.tgid);
+            Ok(out)
         }
         KIND_CONNECT => {
             let ev = read_event::<ConnectEvent>(bytes)?;
-            let pid = ev.header.pid as i32;
-            let enrich = enrichment::enrich(ev.header.pid);
-            Ok(IngestEvent {
-                time: now,
-                event_type: "network",
-                ocsf_class_uid: CLASS_NETWORK_ACTIVITY,
-                ocsf_activity_id: Some(6),
-                action: Some("connect".into()),
-                process: Some(ProcessCtx {
-                    pid: Some(pid),
-                    parent_pid: enrich.parent_pid,
-                    name: cstring_from_bytes(&ev.header.comm),
-                    binary: enrich.exe,
-                    args: None,
-                    cwd: None,
+            let mut out = base_event(
+                &ev.header,
+                identity,
+                None,
+                "network",
+                CLASS_NETWORK_ACTIVITY,
+                6,
+                "connect",
+            );
+            out.network = Some(NetworkCtx {
+                destination_ip: ip_from_family(ev.family, &ev.daddr),
+                destination_port: Some(u16::from_be(ev.dport) as i32),
+                source_ip: ip_from_family(ev.family, &ev.saddr),
+                source_port: Some(u16::from_be(ev.sport) as i32),
+                protocol: Some(match ev.protocol {
+                    6 => "tcp".into(),
+                    17 => "udp".into(),
+                    o => format!("proto-{o}"),
                 }),
-                user: Some(UserCtx {
-                    uid: Some(ev.header.uid as i32),
-                    gid: Some(ev.header.gid as i32),
-                    name: None,
-                }),
-                container: build_container_ctx(enrich.container_id, cri),
-                network: Some(NetworkCtx {
-                    destination_ip: ip_from_family(ev.family, &ev.daddr),
-                    destination_port: Some(u16::from_be(ev.dport) as i32),
-                    source_ip: ip_from_family(ev.family, &ev.saddr),
-                    source_port: Some(u16::from_be(ev.sport) as i32),
-                    protocol: Some(match ev.protocol {
-                        6 => "tcp".into(),
-                        17 => "udp".into(),
-                        o => format!("proto-{o}"),
-                    }),
-                }),
-                file: None,
-                privilege_change: None,
-                metadata: None,
-            })
+            });
+            Ok(out)
         }
         KIND_OPENAT => {
             let ev = read_event::<OpenatEvent>(bytes)?;
-            let pid = ev.header.pid as i32;
-            let enrich = enrichment::enrich(ev.header.pid);
-            Ok(IngestEvent {
-                time: now,
-                event_type: "file",
-                ocsf_class_uid: CLASS_FILE_ACTIVITY,
-                ocsf_activity_id: Some(3),
-                action: Some("openat".into()),
-                process: Some(ProcessCtx {
-                    pid: Some(pid),
-                    parent_pid: enrich.parent_pid,
-                    name: cstring_from_bytes(&ev.header.comm),
-                    binary: enrich.exe,
-                    args: None,
-                    cwd: None,
-                }),
-                user: Some(UserCtx {
-                    uid: Some(ev.header.uid as i32),
-                    gid: Some(ev.header.gid as i32),
-                    name: None,
-                }),
-                container: build_container_ctx(enrich.container_id, cri),
-                network: None,
-                file: Some(FileCtx {
-                    path: cstring_from_bytes(&ev.path),
-                    flags: Some(format_openat_flags(ev.flags)),
-                }),
-                privilege_change: None,
-                metadata: None,
-            })
+            let mut out = base_event(
+                &ev.header,
+                identity,
+                None,
+                "file",
+                CLASS_FILE_ACTIVITY,
+                3,
+                "openat",
+            );
+            out.file = Some(FileCtx {
+                path: cstring_from_bytes(&ev.path),
+                flags: Some(format_openat_flags(ev.flags)),
+            });
+            Ok(out)
         }
         KIND_SETUID => {
             let ev = read_event::<SetuidEvent>(bytes)?;
-            let pid = ev.header.pid as i32;
-            let enrich = enrichment::enrich(ev.header.pid);
-            Ok(IngestEvent {
-                time: now,
-                event_type: "privilege",
-                ocsf_class_uid: CLASS_AUTHENTICATION,
-                ocsf_activity_id: Some(1),
-                action: Some("setuid".into()),
-                process: Some(ProcessCtx {
-                    pid: Some(pid),
-                    parent_pid: enrich.parent_pid,
-                    name: cstring_from_bytes(&ev.header.comm),
-                    binary: enrich.exe,
-                    args: None,
-                    cwd: None,
-                }),
-                user: Some(UserCtx {
-                    uid: Some(ev.header.uid as i32),
-                    gid: Some(ev.header.gid as i32),
-                    name: None,
-                }),
-                container: build_container_ctx(enrich.container_id, cri),
-                network: None,
-                file: None,
-                privilege_change: Some(json!({
-                    "from_uid": ev.old_uid,
-                    "to_uid":   ev.new_uid,
-                })),
-                metadata: None,
-            })
+            let mut out = base_event(
+                &ev.header,
+                identity,
+                None,
+                "privilege",
+                CLASS_AUTHENTICATION,
+                1,
+                "setuid",
+            );
+            out.privilege_change = Some(json!({
+                "from_uid": ev.old_uid,
+                "to_uid":   ev.new_uid,
+            }));
+            Ok(out)
         }
         other => anyhow::bail!("unknown event kind {other}"),
     }
@@ -473,5 +529,38 @@ fn format_openat_flags(flags: i32) -> String {
         "O_RDONLY".into()
     } else {
         parts.join("|")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::field_offset;
+
+    const FORK_72: &str = "name: sched_process_fork
+ID: 312
+format:
+\tfield:unsigned short common_type;\toffset:0;\tsize:2;\tsigned:0;
+\tfield:int common_pid;\toffset:4;\tsize:4;\tsigned:1;
+
+\tfield:__data_loc char[] parent_comm;\toffset:8;\tsize:4;\tsigned:0;
+\tfield:pid_t parent_pid;\toffset:12;\tsize:4;\tsigned:1;
+\tfield:pid_t child_pid;\toffset:20;\tsize:4;\tsigned:1;
+";
+
+    const NEWTASK: &str = "format:
+\tfield:int common_pid;\toffset:4;\tsize:4;\tsigned:1;
+\tfield:pid_t pid;\toffset:8;\tsize:4;\tsigned:1;
+\tfield:char comm[16];\toffset:12;\tsize:16;\tsigned:0;
+\tfield:unsigned long clone_flags;\toffset:32;\tsize:8;\tsigned:0;
+";
+
+    #[test]
+    fn reads_offsets_from_format_files() {
+        assert_eq!(field_offset(NEWTASK, "pid"), Some(8));
+        assert_eq!(field_offset(NEWTASK, "clone_flags"), Some(32));
+        assert_eq!(field_offset(NEWTASK, "comm"), Some(12));
+        assert_eq!(field_offset(FORK_72, "child_pid"), Some(20));
+        assert_eq!(field_offset(FORK_72, "parent_comm"), Some(8));
+        assert_eq!(field_offset(NEWTASK, "missing"), None);
     }
 }
