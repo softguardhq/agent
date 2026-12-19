@@ -20,7 +20,7 @@ admin enables it, it acts only on the exact process named in an alert.
 | `sys_enter_execve` tracepoint | Process starts: pid, parent, binary, arguments, working directory |
 | `sys_enter_openat` tracepoint | File opens, filtered in the kernel to a list of sensitive paths |
 | `tcp_v4_connect` / `tcp_v6_connect` kprobes | Outbound TCP connections: destination address and port |
-| `__sys_setuid` fentry, with kprobe fallback | User ID changes |
+| `sys_enter_setuid` tracepoint | User ID changes: old and new uid |
 
 Events from all hooks share one BPF ring buffer. In userspace the agent adds
 the full command line, executable path and, on Kubernetes nodes running
@@ -30,8 +30,8 @@ containerd, the pod, namespace, container and image names.
 
 | Kernel | Support |
 |---|---|
-| 5.8 and newer | Full: ring buffer, fentry, CO-RE |
-| 5.4 to 5.7 | Tracepoints attach; fentry hooks fall back to kprobes |
+| 5.8 and newer | Full: ring buffer, tracepoints, kprobes |
+| 5.4 to 5.7 | Tracepoints and kprobes attach |
 | Older than 5.4 | Not supported |
 
 Kernels without `/sys/kernel/btf/vmlinux` (for example RHEL 8 or Amazon

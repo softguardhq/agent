@@ -13,8 +13,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use anyhow::{Context, Result};
 use aya::{
     maps::{HashMap as AyaHashMap, RingBuf},
-    programs::{FEntry, KProbe, TracePoint},
-    Btf, Ebpf,
+    programs::{KProbe, TracePoint},
+    Ebpf,
 };
 use chrono::Utc;
 use serde_json::json;
@@ -84,27 +84,13 @@ pub async fn spawn(
         warn!(error = ?err, "attach tcp_v6_connect failed");
     }
 
-    // setuid: try fentry first (cheaper), fall back to kprobe (broader
-    // compat). On kernel 6+ x86_64 the BTF type name is `__x64_sys_setuid`,
-    // so the bare `sys_setuid_fentry` attach often fails — kprobe with the
-    // arch-prefixed symbol is the reliable path.
-    let btf = crate::btf::load_with_fallback();
-    if let Err(fentry_err) = attach_fentry(&mut ebpf, "sys_setuid_fentry", btf.as_ref()) {
-        let kprobe_symbols = ["__x64_sys_setuid", "__sys_setuid", "sys_setuid"];
-        let mut kp_attached = false;
-        for sym in kprobe_symbols {
-            match attach_kprobe(&mut ebpf, "sys_setuid_kprobe", sym) {
-                Ok(()) => {
-                    info!(symbol = sym, "attached sys_setuid via kprobe");
-                    kp_attached = true;
-                    break;
-                }
-                Err(err) => warn!(symbol = sym, error = ?err, "kprobe attach attempt failed"),
-            }
-        }
-        if !kp_attached {
-            warn!(error = ?fentry_err, "attach sys_setuid failed (no kprobe fallback worked either)");
-        }
+    if let Err(err) = attach_tracepoint(
+        &mut ebpf,
+        "sys_enter_setuid",
+        "syscalls",
+        "sys_enter_setuid",
+    ) {
+        warn!(error = ?err, "attach sys_enter_setuid failed");
     }
 
     // Wire the ring buffer and spawn the consumer.
@@ -136,17 +122,6 @@ fn attach_tracepoint(ebpf: &mut Ebpf, program: &str, category: &str, name: &str)
         .try_into()?;
     tp.load()?;
     tp.attach(category, name)?;
-    Ok(())
-}
-
-fn attach_fentry(ebpf: &mut Ebpf, program: &str, btf: Option<&Btf>) -> Result<()> {
-    let fe: &mut FEntry = ebpf
-        .program_mut(program)
-        .with_context(|| format!("program {program} not found"))?
-        .try_into()?;
-    let btf = btf.context("BTF not available — cannot attach fentry hooks")?;
-    fe.load(program, btf)?;
-    fe.attach()?;
     Ok(())
 }
 
