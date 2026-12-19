@@ -199,7 +199,7 @@ fn populate_sensitive_paths(ebpf: &mut Ebpf) -> Result<()> {
         }
         let mut key = [0u8; 64];
         key[..bytes.len()].copy_from_slice(bytes);
-        if let Err(err) = map.insert(key, 1u8, 0) {
+        if let Err(err) = map.insert(&key, &1u8, 0) {
             warn!(%path, error=?err, "inserting into SENSITIVE_PATHS failed");
         } else {
             count += 1;
