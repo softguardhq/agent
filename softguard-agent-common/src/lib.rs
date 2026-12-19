@@ -24,6 +24,33 @@ pub const KIND_EXECVE: u32 = 1;
 pub const KIND_CONNECT: u32 = 2;
 pub const KIND_OPENAT: u32 = 3;
 pub const KIND_SETUID: u32 = 4;
+/// A process (thread group) ended. Header only.
+pub const KIND_EXIT: u32 = 5;
+
+// Indexes into the `CONFIG` array map. Userspace reads each tracepoint's
+// `format` file at startup and writes the field offsets here, because the
+// layouts move between kernels (sched_process_fork's child_pid is at 44 on
+// 6.8 and at 20 on 7.x). An offset of 0 means "unknown": the hook bails.
+pub const CFG_NEWTASK_PID_OFF: u32 = 0;
+pub const CFG_NEWTASK_FLAGS_OFF: u32 = 1;
+pub const CFG_MAX: u32 = 8;
+
+/// `clone_flags` bit for a new thread in an existing thread group.
+pub const CLONE_THREAD: u64 = 0x0001_0000;
+
+/// What the kernel remembers about each live process, keyed by tgid in the
+/// `PROCS` map. Times are CLOCK_BOOTTIME nanoseconds, the clock behind
+/// `task_struct.start_boottime` and `/proc/<pid>/stat` field 22, so a
+/// process seeded from /proc at agent start and one first seen at fork
+/// agree once userspace rounds both to clock ticks.
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct ProcInfo {
+    pub start_ns: u64,
+    pub parent_start_ns: u64,
+    pub ppid: u32,
+    pub _pad: u32,
+}
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -32,10 +59,18 @@ pub struct EventHeader {
     pub timestamp_ns: u64,
     pub pid: u32,
     pub tgid: u32,
+    /// Parent tgid from the kernel's `PROCS` map; 0 when the process was
+    /// not seen at fork and was not seeded (userspace falls back to /proc).
     pub ppid: u32,
     pub uid: u32,
     pub gid: u32,
     pub comm: [u8; TASK_COMM_LEN],
+    /// Process start, CLOCK_BOOTTIME ns. 0 when unknown.
+    pub start_ns: u64,
+    /// Parent's start, CLOCK_BOOTTIME ns. 0 when unknown.
+    pub parent_start_ns: u64,
+    /// cgroup v2 id of the task (the cgroup directory's inode number).
+    pub cgroup_id: u64,
 }
 
 #[repr(C)]
@@ -77,6 +112,12 @@ pub struct SetuidEvent {
     pub header: EventHeader,
     pub old_uid: u32,
     pub new_uid: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct ExitEvent {
+    pub header: EventHeader,
 }
 
 // Plugin-friendly: future event types can add their own struct and

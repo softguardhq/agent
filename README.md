@@ -67,6 +67,8 @@ docker run -d --name softguard-agent --restart unless-stopped \
   -v /sys/kernel/tracing:/sys/kernel/tracing \
   -v /sys/kernel/debug:/sys/kernel/debug \
   -v /proc:/host/proc:ro \
+  -v /sys/fs/cgroup:/host/sys/fs/cgroup:ro \
+  -v /var/run/docker.sock:/var/run/docker.sock:ro \
   -v softguard-state:/var/lib/softguard \
   -e SOFTGUARD_INGEST_URL="https://<your-ingest-host>/ingest" \
   -e SOFTGUARD_TENANT_ID="<tenant-id>" \
@@ -78,6 +80,14 @@ docker run -d --name softguard-agent --restart unless-stopped \
 The `softguard-state` volume keeps the agent's certificate, so restarts
 don't enroll again. The two `/sys/kernel` tracing mounts are required:
 without them the agent exits at start with `tracefs not found`.
+
+`--pid=host` is required for process ancestry. The host cgroup tree lets
+the agent name the container of a process that exited within
+milliseconds. The Docker socket adds container names, images, digests and
+Compose service labels; without it events carry the bare container id.
+The agent only reads container and image details from it (`GET`
+requests), but the socket itself grants full control of Docker, so leave
+the mount out if you prefer.
 
 ### systemd (no container runtime)
 
