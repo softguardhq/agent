@@ -21,7 +21,7 @@ the happy-path startup line.
 ── Kernel support ────────────────────────────────────────────────────────────
 
   5.8+   fully supported
-  5.4–5.7 tracepoints attach; fentry paths skipped with a warning
+  5.4–5.7 tracepoints and kprobes attach
   <5.4   unsupported
 
 Nodes tagged `kubernetes.io/os=windows` are automatically skipped via the

@@ -9,7 +9,7 @@
 //!     via the `SENSITIVE_PATHS` map (exact match on first 64 bytes)
 //!   - `kprobe/tcp_v4_connect`        — outbound IPv4 TCP
 //!   - `kprobe/tcp_v6_connect`        — outbound IPv6 TCP
-//!   - `fentry/__sys_setuid`          — uid change
+//!   - `tp/syscalls/sys_enter_setuid` — uid change
 //!
 //! Parent PID is intentionally not read here — userspace fills it from
 //! `/proc/<pid>/status` in the enrichment pass. Doing it in kernel space
@@ -25,9 +25,9 @@ use aya_ebpf::{
         bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_current_uid_gid, bpf_ktime_get_ns,
         bpf_probe_read_kernel, bpf_probe_read_user, bpf_probe_read_user_str_bytes,
     },
-    macros::{fentry, kprobe, map, tracepoint},
+    macros::{kprobe, map, tracepoint},
     maps::{HashMap, RingBuf},
-    programs::{FEntryContext, ProbeContext, TracePointContext},
+    programs::{ProbeContext, TracePointContext},
     EbpfContext,
 };
 use softguard_agent_common::{
@@ -292,8 +292,10 @@ fn try_tcp_connect_v4(ctx: ProbeContext) -> Result<u32, i64> {
         (*ev).saddr = [0; 16];
         (*ev).daddr = [0; 16];
 
-        // sin_addr is already big-endian; copy its 4 bytes into daddr[0..4].
-        let ip = sa.sin_addr.to_be_bytes();
+        // sin_addr holds the address in network order as it sits in memory;
+        // copy those 4 bytes into daddr[0..4] unchanged. (`to_be_bytes` on
+        // a little-endian CPU reversed them: 127.0.0.1 became 1.0.0.127.)
+        let ip = sa.sin_addr.to_ne_bytes();
         (*ev).daddr[0] = ip[0];
         (*ev).daddr[1] = ip[1];
         (*ev).daddr[2] = ip[2];
@@ -349,27 +351,20 @@ fn try_tcp_connect_v6(ctx: ProbeContext) -> Result<u32, i64> {
 // ---------------------------------------------------------------------------
 // setuid — uid change
 //
-// We expose both an fentry (preferred, faster) and a kprobe (broader
-// compat) handler. Userspace tries fentry first and falls back to the
-// kprobe on kernels where the BTF type name isn't `__sys_setuid` (e.g.
-// kernel 6+ on x86_64, where it's actually `__x64_sys_setuid`).
-//
-// Either way the first syscall arg is `uid_t uid` (the target uid).
+// The `syscalls/sys_enter_setuid` tracepoint, like execve and openat: its
+// argument layout is stable on every architecture (`uid_t uid` in an
+// 8-byte slot at offset 16). A kprobe on the `__x64_sys_setuid` wrapper
+// receives a `struct pt_regs *` as its only argument, not the uid, so the
+// old kprobe fallback reported garbage uids.
 // ---------------------------------------------------------------------------
 
-#[fentry(function = "__sys_setuid")]
-pub fn sys_setuid_fentry(ctx: FEntryContext) -> u32 {
-    let new_uid: u32 = unsafe { ctx.arg(0) };
-    emit_setuid(&ctx, new_uid)
-}
-
-#[kprobe]
-pub fn sys_setuid_kprobe(ctx: ProbeContext) -> u32 {
-    let new_uid: u32 = match ctx.arg(0) {
-        Some(v) => v,
-        None => return 1,
+#[tracepoint]
+pub fn sys_enter_setuid(ctx: TracePointContext) -> u32 {
+    let new_uid: u64 = match unsafe { ctx.read_at(16) } {
+        Ok(v) => v,
+        Err(_) => return 1,
     };
-    emit_setuid(&ctx, new_uid)
+    emit_setuid(&ctx, new_uid as u32)
 }
 
 fn emit_setuid<C: EbpfContext>(ctx: &C, new_uid: u32) -> u32 {

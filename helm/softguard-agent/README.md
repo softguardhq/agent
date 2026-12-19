@@ -88,7 +88,7 @@ identity), and optionally the containerd state directory (read-only).
 ## Supported kernels
 
 - **5.8+**: full support.
-- **5.4 to 5.7**: tracepoints attach; fentry hooks fall back to kprobes.
+- **5.4 to 5.7**: tracepoints and kprobes attach.
 - **Older than 5.4**: not supported.
 
 The DaemonSet only schedules on `kubernetes.io/os: linux` nodes.
