@@ -10,29 +10,35 @@
 //!   - `kprobe/tcp_v4_connect`        — outbound IPv4 TCP
 //!   - `kprobe/tcp_v6_connect`        — outbound IPv6 TCP
 //!   - `tp/syscalls/sys_enter_setuid` — uid change
+//!   - `tp/task/task_newtask`          — lineage: records each new process
+//!     (not thread) in `PROCS` with its start time and parent
+//!   - `tp/sched/sched_process_exit`   — emits an exit event, forgets the pid
 //!
-//! Parent PID is intentionally not read here — userspace fills it from
-//! `/proc/<pid>/status` in the enrichment pass. Doing it in kernel space
-//! needs CO-RE field access on `task_struct.real_parent.tgid` which in
-//! turn needs a generated `vmlinux.rs`. The userspace round-trip is
-//! cheap enough for the event rates we expect in v1.
+//! Lineage lives in the kernel so it survives short-lived processes: by the
+//! time userspace reads `/proc/<pid>` for a process that ran for a few
+//! milliseconds, it is gone. Every event header carries the parent tgid,
+//! both start times and the cgroup id straight from `PROCS` and the helper,
+//! without CO-RE access to `task_struct`.
 
 #![no_std]
 #![no_main]
 
 use aya_ebpf::{
     helpers::{
-        bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_current_uid_gid, bpf_ktime_get_ns,
-        bpf_probe_read_kernel, bpf_probe_read_user, bpf_probe_read_user_str_bytes,
+        bpf_get_current_cgroup_id, bpf_get_current_comm, bpf_get_current_pid_tgid,
+        bpf_get_current_uid_gid, bpf_ktime_get_boot_ns, bpf_ktime_get_ns, bpf_probe_read_kernel,
+        bpf_probe_read_user, bpf_probe_read_user_str_bytes,
     },
     macros::{kprobe, map, tracepoint},
-    maps::{HashMap, RingBuf},
+    maps::{Array, HashMap, LruHashMap, RingBuf},
     programs::{ProbeContext, TracePointContext},
     EbpfContext,
 };
 use softguard_agent_common::{
-    ConnectEvent, EventHeader, ExecveEvent, OpenatEvent, SetuidEvent, ARGS_MAX_SLOTS,
-    ARGS_SLOT_LEN, KIND_CONNECT, KIND_EXECVE, KIND_OPENAT, KIND_SETUID, PATH_LEN, TASK_COMM_LEN,
+    ConnectEvent, EventHeader, ExecveEvent, ExitEvent, OpenatEvent, ProcInfo, SetuidEvent,
+    ARGS_MAX_SLOTS, ARGS_SLOT_LEN, CFG_MAX, CFG_NEWTASK_FLAGS_OFF, CFG_NEWTASK_PID_OFF,
+    CLONE_THREAD, KIND_CONNECT, KIND_EXECVE, KIND_EXIT, KIND_OPENAT, KIND_SETUID, PATH_LEN,
+    TASK_COMM_LEN,
 };
 
 // 256 KiB ring buffer. Tune based on peak event rate (see README).
@@ -45,6 +51,21 @@ static EVENTS: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
 // prefix matching lands in v1.5.
 #[map(name = "SENSITIVE_PATHS")]
 static SENSITIVE_PATHS: HashMap<[u8; 64], u8> = HashMap::with_max_entries(256, 0);
+
+// Live processes by tgid. Userspace seeds it from /proc before attaching
+// the lineage hooks; `task_newtask` adds each new process and
+// `sched_process_exit` removes it. LRU so a missed exit can never fill it.
+#[map(name = "PROCS")]
+static PROCS: LruHashMap<u32, ProcInfo> = LruHashMap::with_max_entries(65536, 0);
+
+// Tracepoint field offsets read by userspace from each `format` file.
+#[map(name = "CONFIG")]
+static CONFIG: Array<u32> = Array::with_max_entries(CFG_MAX, 0);
+
+#[inline(always)]
+fn config(idx: u32) -> u32 {
+    CONFIG.get(idx).copied().unwrap_or(0)
+}
 
 // ---------------------------------------------------------------------------
 // Common helpers
@@ -66,16 +87,23 @@ fn fill_header<C: EbpfContext>(_ctx: &C, kind: u32) -> EventHeader {
         comm[..n].copy_from_slice(&c[..n]);
     }
 
+    let (ppid, start_ns, parent_start_ns) = match unsafe { PROCS.get(&tgid) } {
+        Some(p) => (p.ppid, p.start_ns, p.parent_start_ns),
+        None => (0, 0, 0),
+    };
+
     EventHeader {
         kind,
         timestamp_ns: unsafe { bpf_ktime_get_ns() },
         pid,
         tgid,
-        // ppid left 0 here — userspace /proc enrichment fills it.
-        ppid: 0,
+        ppid,
         uid,
         gid,
         comm,
+        start_ns,
+        parent_start_ns,
+        cgroup_id: unsafe { bpf_get_current_cgroup_id() },
     }
 }
 
@@ -381,6 +409,73 @@ fn emit_setuid<C: EbpfContext>(ctx: &C, new_uid: u32) -> u32 {
         (*ev).new_uid = new_uid;
     }
     entry.submit(0);
+    0
+}
+
+// ---------------------------------------------------------------------------
+// task_newtask — a new task was created. Runs in the parent's context, so
+// the current tgid is the parent. Threads (CLONE_THREAD) share their
+// parent's tgid and are skipped; only new processes get a PROCS entry.
+//
+// Field offsets come from CONFIG because the layout is not guaranteed
+// across kernels (it is pid@8, clone_flags@32 on 6.8 and 7.2 today).
+// ---------------------------------------------------------------------------
+
+#[tracepoint]
+pub fn task_newtask(ctx: TracePointContext) -> u32 {
+    try_newtask(ctx).unwrap_or(1)
+}
+
+fn try_newtask(ctx: TracePointContext) -> Result<u32, i64> {
+    let pid_off = config(CFG_NEWTASK_PID_OFF);
+    let flags_off = config(CFG_NEWTASK_FLAGS_OFF);
+    if pid_off == 0 || flags_off == 0 {
+        return Ok(1);
+    }
+    let flags: u64 = unsafe { ctx.read_at(flags_off as usize)? };
+    if flags & CLONE_THREAD != 0 {
+        return Ok(0);
+    }
+    let child: i32 = unsafe { ctx.read_at(pid_off as usize)? };
+    if child <= 0 {
+        return Ok(1);
+    }
+
+    let parent = (bpf_get_current_pid_tgid() >> 32) as u32;
+    let parent_start_ns = match unsafe { PROCS.get(&parent) } {
+        Some(p) => p.start_ns,
+        None => 0,
+    };
+    let info = ProcInfo {
+        start_ns: unsafe { bpf_ktime_get_boot_ns() },
+        parent_start_ns,
+        ppid: parent,
+        _pad: 0,
+    };
+    let _ = PROCS.insert(&(child as u32), &info, 0);
+    Ok(0)
+}
+
+// ---------------------------------------------------------------------------
+// sched_process_exit — runs in the exiting task's context, once per thread.
+// Only the thread-group leader's exit (pid == tgid) ends the process.
+// ---------------------------------------------------------------------------
+
+#[tracepoint]
+pub fn sched_process_exit(ctx: TracePointContext) -> u32 {
+    let pid_tgid = bpf_get_current_pid_tgid();
+    let tgid = (pid_tgid >> 32) as u32;
+    if (pid_tgid & 0xffff_ffff) as u32 != tgid {
+        return 0;
+    }
+    let header = fill_header(&ctx, KIND_EXIT);
+    if let Some(mut entry) = EVENTS.reserve::<ExitEvent>(0) {
+        unsafe {
+            (*entry.as_mut_ptr()).header = header;
+        }
+        entry.submit(0);
+    }
+    let _ = PROCS.remove(&tgid);
     0
 }
 

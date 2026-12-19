@@ -54,6 +54,11 @@ agent:
   #   "warn,softguard_agent=debug"           — debug only for the agent
   logLevel: "info,softguard_agent=debug"
 
+  # Cluster name used in workload keys (k8s:<cluster>/<namespace>/<kind>/<name>)
+  # so two clusters running a Deployment of the same name stay separate.
+  # The node cannot tell the agent its cluster's name. Empty = "default".
+  clusterName: ""
+
   # Additional env vars, e.g. proxy config.
   extraEnv: []
   # - name: HTTPS_PROXY
@@ -156,6 +161,15 @@ volumes:
   procHost:
     enabled: true
     path: /proc
+
+  # Host cgroup v2 tree, read-only. Kernel events carry a cgroup id; the
+  # agent maps it to a container by finding that cgroup here, which works
+  # even for processes that exit before /proc/<pid>/cgroup can be read.
+  # Mounted at /host/sys/fs/cgroup because the pod's own /sys/fs/cgroup
+  # only shows the pod's subtree.
+  cgroupHost:
+    enabled: true
+    path: /sys/fs/cgroup
 
   # CRI enrichment: pod / image / namespace labels for every container the
   # agent observes.

@@ -44,15 +44,6 @@ pub struct ContainerMeta {
     pub container_name: Option<String>,
 }
 
-impl ContainerMeta {
-    pub fn is_empty(&self) -> bool {
-        self.image.is_none()
-            && self.pod_name.is_none()
-            && self.pod_namespace.is_none()
-            && self.container_name.is_none()
-    }
-}
-
 #[derive(Deserialize)]
 struct OciSpec {
     #[serde(default)]

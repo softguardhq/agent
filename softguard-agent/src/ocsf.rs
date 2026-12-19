@@ -30,6 +30,8 @@ pub struct IngestEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub container: Option<ContainerCtx>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub workload: Option<crate::workload::Workload>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub network: Option<NetworkCtx>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<FileCtx>,
@@ -53,6 +55,21 @@ pub struct ProcessCtx {
     pub args: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Stable process identity: `<boot id prefix>-<pid>-<start ticks>`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exec_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_exec_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<DateTime<Utc>>,
+    /// Thread that triggered the event, when it is not the main thread.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tid: Option<i32>,
+    /// Ancestors, nearest first. Sent the first time a process appears in
+    /// this agent run and on every exec; omitted otherwise (the ingest keeps
+    /// the process tree and joins it by exec id).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ancestry: Option<Vec<crate::lineage::Ancestor>>,
 }
 
 #[derive(Debug, Serialize, Default)]
@@ -77,6 +94,13 @@ pub struct ContainerCtx {
     pub pod_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pod_namespace: Option<String>,
+    /// docker, containerd, cri-o or podman.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_digest: Option<String>,
 }
 
 #[derive(Debug, Serialize, Default)]

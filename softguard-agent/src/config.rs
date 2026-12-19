@@ -25,6 +25,15 @@ pub struct Config {
     /// to recover image / pod_name / pod_namespace for events. Unset =
     /// enrichment disabled (events still ship, just without pod metadata).
     pub cri_state_dir: Option<PathBuf>,
+    /// Docker Engine socket for container names, images and Compose labels.
+    /// Skipped when the file does not exist.
+    pub docker_socket: Option<PathBuf>,
+    /// Root of the host cgroup v2 tree, scanned to name the cgroup of a
+    /// process that exited before /proc could be read.
+    pub cgroup_root: PathBuf,
+    /// Cluster name for Kubernetes workload keys. The agent cannot learn
+    /// it from the node, so the Helm chart passes it in.
+    pub cluster_name: Option<String>,
 }
 
 impl Config {
@@ -63,6 +72,28 @@ impl Config {
                 .ok()
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from),
+            docker_socket: Some(
+                env::var("SOFTGUARD_DOCKER_SOCKET")
+                    .unwrap_or_else(|_| "/var/run/docker.sock".into()),
+            )
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from),
+            // A container's own /sys/fs/cgroup shows only its subtree (private
+            // cgroup namespace), so the install mounts the host tree at
+            // /host/sys/fs/cgroup; prefer it when present.
+            cgroup_root: env::var("SOFTGUARD_CGROUP_ROOT")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| {
+                    let host = PathBuf::from("/host/sys/fs/cgroup");
+                    if host.is_dir() {
+                        host
+                    } else {
+                        PathBuf::from("/sys/fs/cgroup")
+                    }
+                }),
+            cluster_name: env::var("SOFTGUARD_CLUSTER_NAME")
+                .ok()
+                .filter(|s| !s.is_empty()),
         })
     }
 
@@ -114,6 +145,9 @@ impl std::fmt::Debug for Config {
             )
             .field("state_dir", &self.state_dir)
             .field("cri_state_dir", &self.cri_state_dir)
+            .field("docker_socket", &self.docker_socket)
+            .field("cgroup_root", &self.cgroup_root)
+            .field("cluster_name", &self.cluster_name)
             .finish()
     }
 }

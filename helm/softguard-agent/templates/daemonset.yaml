@@ -96,6 +96,10 @@ spec:
             - name: SOFTGUARD_STATE_DIR
               value: /var/lib/softguard
             {{- end }}
+            {{- with .Values.agent.clusterName }}
+            - name: SOFTGUARD_CLUSTER_NAME
+              value: {{ . | quote }}
+            {{- end }}
             - name: RUST_LOG
               value: {{ .Values.agent.logLevel | quote }}
             {{- with .Values.agent.extraEnv }}
@@ -119,6 +123,11 @@ spec:
             {{- if .Values.volumes.procHost.enabled }}
             - name: proc-host
               mountPath: /host/proc
+              readOnly: true
+            {{- end }}
+            {{- if .Values.volumes.cgroupHost.enabled }}
+            - name: cgroup-host
+              mountPath: /host/sys/fs/cgroup
               readOnly: true
             {{- end }}
             {{- if .Values.volumes.cri.enabled }}
@@ -148,6 +157,12 @@ spec:
         - name: proc-host
           hostPath:
             path: {{ .Values.volumes.procHost.path }}
+            type: Directory
+        {{- end }}
+        {{- if .Values.volumes.cgroupHost.enabled }}
+        - name: cgroup-host
+          hostPath:
+            path: {{ .Values.volumes.cgroupHost.path }}
             type: Directory
         {{- end }}
         {{- if .Values.volumes.cri.enabled }}
