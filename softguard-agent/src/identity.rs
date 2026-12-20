@@ -99,6 +99,7 @@ impl Identity {
             parent_exec_id: r.parent_exec_id,
             start_time: Some(r.start_time),
             ancestry: r.ancestry,
+            fileless: None,
         };
 
         let kind = self

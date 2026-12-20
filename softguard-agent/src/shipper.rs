@@ -160,6 +160,7 @@ async fn flush(
         agent_hostname: Some(config.agent_name.clone()),
         agent_version: Some(env!("CARGO_PKG_VERSION").into()),
         kernel_version: kernel_version(),
+        sensor: crate::sensor::snapshot(),
         events,
     };
 

@@ -26,6 +26,58 @@ pub const KIND_OPENAT: u32 = 3;
 pub const KIND_SETUID: u32 = 4;
 /// A process (thread group) ended. Header only.
 pub const KIND_EXIT: u32 = 5;
+/// rename / unlink / chmod on a watched path.
+pub const KIND_FILEOP: u32 = 6;
+/// A DNS query sent or answer received (raw message bytes).
+pub const KIND_DNS: u32 = 7;
+/// Namespace, mount, ptrace, BPF, module, memfd, capability and
+/// writable+executable memory operations.
+pub const KIND_KERNEL: u32 = 8;
+
+/// Number of slots in the `DROPS` per-CPU counter array (indexed by kind).
+pub const DROP_SLOTS: u32 = 16;
+
+// File operations (FileOpEvent.op).
+pub const FILEOP_RENAME: u32 = 1;
+pub const FILEOP_UNLINK: u32 = 2;
+pub const FILEOP_CHMOD: u32 = 3;
+
+// Kernel operations (KernelEvent.op).
+pub const KOP_SETNS: u32 = 1;
+pub const KOP_UNSHARE: u32 = 2;
+pub const KOP_MOUNT: u32 = 3;
+pub const KOP_PTRACE: u32 = 4;
+pub const KOP_BPF_PROG_LOAD: u32 = 5;
+pub const KOP_INIT_MODULE: u32 = 6;
+pub const KOP_FINIT_MODULE: u32 = 7;
+pub const KOP_DELETE_MODULE: u32 = 8;
+pub const KOP_MEMFD_CREATE: u32 = 9;
+pub const KOP_CAPSET: u32 = 10;
+pub const KOP_RWX_MMAP: u32 = 11;
+pub const KOP_RWX_MPROTECT: u32 = 12;
+
+// Privilege operations (SetuidEvent.op).
+pub const PRIV_SETUID: u32 = 1;
+pub const PRIV_SETREUID: u32 = 2;
+pub const PRIV_SETRESUID: u32 = 3;
+pub const PRIV_SETFSUID: u32 = 4;
+pub const PRIV_SETGID: u32 = 5;
+pub const PRIV_SETREGID: u32 = 6;
+pub const PRIV_SETRESGID: u32 = 7;
+pub const PRIV_SETFSGID: u32 = 8;
+
+/// Bytes of a DNS message captured (the classic UDP limit).
+pub const DNS_LEN: usize = 512;
+/// Watched-path trie value: report only opens for writing (renames,
+/// unlinks and chmods are always reported). Without it, every open is.
+pub const WATCH_WRITES_ONLY: u8 = 1;
+/// open flags that mean "for writing": O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND.
+pub const OPEN_WRITE_MASK: i32 = 0x1 | 0x2 | 0x40 | 0x200 | 0x400;
+
+/// Bytes of each path in the watched-path trie key.
+pub const TRIE_PATH_LEN: usize = 128;
+/// Bytes of each string argument in a KernelEvent.
+pub const KSTR_LEN: usize = 128;
 
 // Indexes into the `CONFIG` array map. Userspace reads each tracepoint's
 // `format` file at startup and writes the field offsets here, because the
@@ -77,6 +129,11 @@ pub struct EventHeader {
 #[derive(Copy, Clone)]
 pub struct ExecveEvent {
     pub header: EventHeader,
+    /// `execveat` flags (AT_EMPTY_PATH = 0x1000 means "run this fd", the
+    /// fileless-exec pattern); 0 for `execve`.
+    pub flags: u32,
+    /// `execveat` directory fd; -100 (AT_FDCWD) for `execve`.
+    pub dirfd: i32,
     pub filename: [u8; FILENAME_LEN],
     /// Fixed-slot argv. Each slot is NUL-terminated; entries past
     /// `args_count` are zero-padded. Use `args_count` instead of scanning
@@ -110,14 +167,76 @@ pub struct OpenatEvent {
 #[derive(Copy, Clone)]
 pub struct SetuidEvent {
     pub header: EventHeader,
-    pub old_uid: u32,
-    pub new_uid: u32,
+    /// One of the PRIV_* constants.
+    pub op: u32,
+    /// The caller's uid (or gid, for the gid calls) before the call.
+    pub old_id: u32,
+    /// Syscall arguments in order (real, effective, saved); u32::MAX means
+    /// "unchanged" (-1) or "not an argument of this call".
+    pub ids: [u32; 3],
+    pub _pad: u32,
 }
 
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct ExitEvent {
     pub header: EventHeader,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct FileOpEvent {
+    pub header: EventHeader,
+    /// One of the FILEOP_* constants.
+    pub op: u32,
+    /// chmod mode; renameat2 / unlinkat flags.
+    pub arg: u32,
+    pub path: [u8; FILENAME_LEN],
+    /// rename target.
+    pub path2: [u8; FILENAME_LEN],
+}
+
+/// Direction of a DnsEvent.
+pub const DNS_QUERY: u32 = 1;
+pub const DNS_ANSWER: u32 = 2;
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct DnsEvent {
+    pub header: EventHeader,
+    pub direction: u32,
+    /// Bytes of `data` that hold the message (0 when the payload could not
+    /// be read, e.g. a resolver that sends with write()).
+    pub len: u32,
+    pub family: u16,
+    pub _pad: [u8; 6],
+    /// Server address for a query (v4 in the first 4 bytes).
+    pub daddr: [u8; 16],
+    pub data: [u8; DNS_LEN],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct KernelEvent {
+    pub header: EventHeader,
+    /// One of the KOP_* constants.
+    pub op: u32,
+    pub _pad: u32,
+    pub args: [u64; 3],
+    pub s1: [u8; KSTR_LEN],
+    pub s2: [u8; KSTR_LEN],
+    pub s3: [u8; 32],
+}
+
+/// A user buffer seen at syscall entry, matched up later in the same
+/// thread (per-CPU slot; `tid` guards against a migration in between).
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct UserBuf {
+    pub tid: u32,
+    pub _pad: u32,
+    pub ptr: u64,
+    pub len: u64,
 }
 
 // Plugin-friendly: future event types can add their own struct and
