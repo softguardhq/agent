@@ -12,6 +12,10 @@ pub struct IngestBatch {
     pub agent_hostname: Option<String>,
     pub agent_version: Option<String>,
     pub kernel_version: Option<String>,
+    /// Hooks attached / missing and events dropped in the kernel; see
+    /// `sensor.rs`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sensor: Option<Value>,
     pub events: Vec<IngestEvent>,
 }
 
@@ -37,6 +41,13 @@ pub struct IngestEvent {
     pub file: Option<FileCtx>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub privilege_change: Option<Value>,
+    /// DNS query or answer (event_type "dns").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns: Option<crate::dns::DnsMessage>,
+    /// Namespace / mount / ptrace / BPF / module / memfd / capability /
+    /// memory operation (event_type "kernel").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kernel: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
 }
@@ -70,6 +81,9 @@ pub struct ProcessCtx {
     /// the process tree and joins it by exec id).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ancestry: Option<Vec<crate::lineage::Ancestor>>,
+    /// Exec of a file descriptor or memfd rather than a path on disk.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fileless: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Default)]
@@ -123,6 +137,12 @@ pub struct FileCtx {
     pub path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub flags: Option<String>,
+    /// rename destination.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_path: Option<String>,
+    /// chmod mode, octal (e.g. "4755").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -133,6 +153,8 @@ pub const CLASS_PROCESS_ACTIVITY: i32 = 1007;
 pub const CLASS_NETWORK_ACTIVITY: i32 = 4001;
 pub const CLASS_FILE_ACTIVITY: i32 = 1001;
 pub const CLASS_AUTHENTICATION: i32 = 3002;
+pub const CLASS_DNS_ACTIVITY: i32 = 4003;
+pub const CLASS_KERNEL_ACTIVITY: i32 = 1003;
 
 pub fn cstring_from_bytes(buf: &[u8]) -> Option<String> {
     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());

@@ -3,22 +3,35 @@
 //! All programs write into a single `BPF_MAP_TYPE_RINGBUF` named `EVENTS`.
 //! Userspace demultiplexes based on the `kind` field in each event header.
 //!
-//! Hooks (v1):
-//!   - `tp/syscalls/sys_enter_execve` — process exec (full argv collected)
-//!   - `tp/syscalls/sys_enter_openat` — file open, **filtered in-kernel**
-//!     via the `SENSITIVE_PATHS` map (exact match on first 64 bytes)
-//!   - `kprobe/tcp_v4_connect`        — outbound IPv4 TCP
-//!   - `kprobe/tcp_v6_connect`        — outbound IPv6 TCP
-//!   - `tp/syscalls/sys_enter_setuid` — uid change
-//!   - `tp/task/task_newtask`          — lineage: records each new process
-//!     (not thread) in `PROCS` with its start time and parent
-//!   - `tp/sched/sched_process_exit`   — emits an exit event, forgets the pid
+//! Hooks:
+//!   - `execve` / `execveat` — argv is captured at syscall entry and held
+//!     per thread; the event is emitted only when the syscall returns 0, so
+//!     failed attempts (a shell trying each PATH entry) are not reported
+//!   - `openat` and `rename*` / `unlink*` / `chmod` / `fchmodat` —
+//!     **filtered in-kernel** against `SENSITIVE_PATHS`, a longest-prefix
+//!     trie (an entry that includes its NUL terminator matches exactly; one
+//!     without matches as a prefix)
+//!   - `udp_sendmsg` / `udpv6_sendmsg` (kprobes) + the send/recv syscalls —
+//!     DNS: a query to port 53 is emitted with its message bytes, and the
+//!     next replies the same thread reads are emitted as answers
+//!   - `tcp_v4_connect` / `tcp_v6_connect` (kprobes) — outbound TCP
+//!   - the setuid/setgid family — uid and gid changes
+//!   - `setns`, `unshare`, `mount`, `ptrace` (attach/poke requests), `bpf`
+//!     (program loads), `init_module` / `finit_module` / `delete_module`,
+//!     `memfd_create`, `capset`, and the first writable+executable `mmap` /
+//!     `mprotect` of each process
+//!   - `task/task_newtask` — lineage: records each new process (not thread)
+//!     in `PROCS` with its start time and parent
+//!   - `sched/sched_process_exit` — emits an exit event, forgets the pid
 //!
 //! Lineage lives in the kernel so it survives short-lived processes: by the
 //! time userspace reads `/proc/<pid>` for a process that ran for a few
 //! milliseconds, it is gone. Every event header carries the parent tgid,
 //! both start times and the cgroup id straight from `PROCS` and the helper,
 //! without CO-RE access to `task_struct`.
+//!
+//! A full ring buffer drops the event and counts it in `DROPS` (per kind),
+//! which userspace reports.
 
 #![no_std]
 #![no_main]
@@ -30,27 +43,24 @@ use aya_ebpf::{
         bpf_probe_read_user, bpf_probe_read_user_str_bytes,
     },
     macros::{kprobe, map, tracepoint},
-    maps::{Array, HashMap, LruHashMap, RingBuf},
+    maps::{lpm_trie::Key, Array, LpmTrie, LruHashMap, PerCpuArray, RingBuf},
     programs::{ProbeContext, TracePointContext},
     EbpfContext,
 };
-use softguard_agent_common::{
-    ConnectEvent, EventHeader, ExecveEvent, ExitEvent, OpenatEvent, ProcInfo, SetuidEvent,
-    ARGS_MAX_SLOTS, ARGS_SLOT_LEN, CFG_MAX, CFG_NEWTASK_FLAGS_OFF, CFG_NEWTASK_PID_OFF,
-    CLONE_THREAD, KIND_CONNECT, KIND_EXECVE, KIND_EXIT, KIND_OPENAT, KIND_SETUID, PATH_LEN,
-    TASK_COMM_LEN,
-};
+use softguard_agent_common::*;
 
-// 256 KiB ring buffer. Tune based on peak event rate (see README).
+// 1 MiB ring buffer. Tune based on peak event rate (see README).
 #[map(name = "EVENTS")]
-static EVENTS: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
+static EVENTS: RingBuf = RingBuf::with_byte_size(1024 * 1024, 0);
 
-// Sensitive-path allowlist populated by userspace at startup. Key is the
-// first 64 bytes of a `sys_enter_openat` filename, NUL-padded. Value is
-// an ignored marker. Exact match only in v1 — an LPM_TRIE upgrade for
-// prefix matching lands in v1.5.
+// Watched paths, populated by userspace before the file hooks attach. A
+// longest-prefix trie over the first TRIE_PATH_LEN bytes of the path:
+// userspace stores exact paths with their NUL terminator (so "/etc/shadow"
+// does not match "/etc/shadow-") and directories without it (so
+// "/root/.aws/" matches everything below). LPM tries require
+// BPF_F_NO_PREALLOC (1).
 #[map(name = "SENSITIVE_PATHS")]
-static SENSITIVE_PATHS: HashMap<[u8; 64], u8> = HashMap::with_max_entries(256, 0);
+static SENSITIVE_PATHS: LpmTrie<[u8; TRIE_PATH_LEN], u8> = LpmTrie::with_max_entries(1024, 1);
 
 // Live processes by tgid. Userspace seeds it from /proc before attaching
 // the lineage hooks; `task_newtask` adds each new process and
@@ -61,6 +71,44 @@ static PROCS: LruHashMap<u32, ProcInfo> = LruHashMap::with_max_entries(65536, 0)
 // Tracepoint field offsets read by userspace from each `format` file.
 #[map(name = "CONFIG")]
 static CONFIG: Array<u32> = Array::with_max_entries(CFG_MAX, 0);
+
+// Exec events waiting for their syscall to return, by thread id.
+#[map(name = "EXEC_STASH")]
+static EXEC_STASH: LruHashMap<u32, ExecveEvent> = LruHashMap::with_max_entries(2048, 0);
+
+// Per-CPU scratch for building an ExecveEvent (too big for the stack).
+#[map(name = "EXEC_SCRATCH")]
+static EXEC_SCRATCH: PerCpuArray<ExecveEvent> = PerCpuArray::with_max_entries(1, 0);
+
+// The user buffer of the last send / recv syscall on this CPU.
+#[map(name = "SEND_BUF")]
+static SEND_BUF: PerCpuArray<UserBuf> = PerCpuArray::with_max_entries(1, 0);
+#[map(name = "RECV_BUF")]
+static RECV_BUF: PerCpuArray<UserBuf> = PerCpuArray::with_max_entries(1, 0);
+
+// Threads that sent a DNS query, with how many replies to read.
+#[map(name = "DNS_WAIT")]
+static DNS_WAIT: LruHashMap<u32, u32> = LruHashMap::with_max_entries(4096, 0);
+
+// Processes that already reported a writable+executable mapping.
+#[map(name = "RWX_SEEN")]
+static RWX_SEEN: LruHashMap<u32, u8> = LruHashMap::with_max_entries(8192, 0);
+
+// Events dropped because the ring buffer was full, by kind.
+#[map(name = "DROPS")]
+static DROPS: PerCpuArray<u64> = PerCpuArray::with_max_entries(DROP_SLOTS, 0);
+
+#[inline(always)]
+fn dropped(kind: u32) {
+    if let Some(p) = DROPS.get_ptr_mut(kind) {
+        unsafe { *p += 1 };
+    }
+}
+
+#[inline(always)]
+fn tid() -> u32 {
+    (bpf_get_current_pid_tgid() & 0xffff_ffff) as u32
+}
 
 #[inline(always)]
 fn config(idx: u32) -> u32 {
@@ -123,43 +171,67 @@ fn fill_header<C: EbpfContext>(_ctx: &C, kind: u32) -> EventHeader {
 
 #[tracepoint]
 pub fn sys_enter_execve(ctx: TracePointContext) -> u32 {
-    try_execve(ctx).unwrap_or(1)
+    let filename: *const u8 = match unsafe { ctx.read_at(16) } {
+        Ok(p) => p,
+        Err(_) => return 1,
+    };
+    let argv: *const *const u8 = match unsafe { ctx.read_at(24) } {
+        Ok(p) => p,
+        Err(_) => return 1,
+    };
+    exec_enter(&ctx, filename, argv, 0, -100).unwrap_or(1)
 }
 
-/// Fixed-slot argv capture. The kernel verifier rejects loops where the
-/// destination offset is a runtime variable (the variable bound makes
-/// stack-bounds analysis intractable). We work around that by unrolling
-/// the slot writes — every `args_slots[N]` access is a compile-time
-/// constant index, so the verifier sees a known-size store per slot.
+// execveat: dfd@16, filename@24, argv@32, envp@40, flags@48.
+#[tracepoint]
+pub fn sys_enter_execveat(ctx: TracePointContext) -> u32 {
+    let read = || -> Result<(i64, *const u8, *const *const u8, i64), i64> {
+        unsafe { Ok((ctx.read_at(16)?, ctx.read_at(24)?, ctx.read_at(32)?, ctx.read_at(48)?)) }
+    };
+    match read() {
+        Ok((dfd, filename, argv, flags)) => {
+            exec_enter(&ctx, filename, argv, flags as u32, dfd as i32).unwrap_or(1)
+        }
+        Err(_) => 1,
+    }
+}
+
+#[tracepoint]
+pub fn sys_exit_execve(ctx: TracePointContext) -> u32 {
+    exec_exit(&ctx)
+}
+
+#[tracepoint]
+pub fn sys_exit_execveat(ctx: TracePointContext) -> u32 {
+    exec_exit(&ctx)
+}
+
+/// Fixed-slot argv capture into a stashed event. The kernel verifier
+/// rejects loops where the destination offset is a runtime variable, so the
+/// slot writes are unrolled — every `args_slots[N]` access is a
+/// compile-time constant index.
 ///
 /// Each slot is read via `bpf_probe_read_user_str_bytes` against
-/// `argv[N]`, the Nth user-pointer in the argument vector. The first NULL
-/// pointer (or a read error) ends the walk; later slots stay empty.
-fn try_execve(ctx: TracePointContext) -> Result<u32, i64> {
-    let filename_ptr: *const u8 = unsafe { ctx.read_at(16)? };
-    let argv_ptr: *const *const u8 = unsafe { ctx.read_at(24)? };
-
-    let header = fill_header(&ctx, KIND_EXECVE);
-
-    let mut entry = match EVENTS.reserve::<ExecveEvent>(0) {
-        Some(e) => e,
+/// `argv[N]`. The first NULL pointer (or a read error) ends the walk.
+fn exec_enter<C: EbpfContext>(
+    ctx: &C,
+    filename_ptr: *const u8,
+    argv_ptr: *const *const u8,
+    flags: u32,
+    dirfd: i32,
+) -> Result<u32, i64> {
+    let ev = match EXEC_SCRATCH.get_ptr_mut(0) {
+        Some(p) => p,
         None => return Ok(1),
     };
-
     unsafe {
-        let ev = entry.as_mut_ptr();
-        (*ev).header = header;
+        (*ev).header = fill_header(ctx, KIND_EXECVE);
+        (*ev).flags = flags;
+        (*ev).dirfd = dirfd;
+        (*ev).filename = [0u8; FILENAME_LEN];
         let _ = bpf_probe_read_user_str_bytes(filename_ptr, &mut (&mut (*ev).filename)[..]);
-
-        // Zero the slots — must happen explicitly so the verifier sees the
-        // memory as initialised. `[[0u8; 32]; 16]` doesn't help because we
-        // write into a reserved ringbuf entry, not a stack slot.
         (*ev).args_slots = [[0u8; ARGS_SLOT_LEN]; ARGS_MAX_SLOTS];
 
-        // Unrolled slot reads. The macro expands to N constant-index
-        // statements — every write into args_slots[I] uses an immediate
-        // offset, which is what the verifier requires.
-        //
         // The NULL that ends argv must stop the walk: on a process's
         // initial stack the envp array follows it directly, so reading on
         // would capture environment variables (which often hold secrets)
@@ -203,24 +275,66 @@ fn try_execve(ctx: TracePointContext) -> Result<u32, i64> {
         read_slot!(14);
         read_slot!(15);
         (*ev).args_count = count;
+        EXEC_STASH.insert(&tid(), &*ev, 0)?;
     }
-
-    entry.submit(0);
     Ok(0)
 }
 
+/// Emit the stashed exec if the syscall succeeded. A successful exec by a
+/// non-leader thread changes its thread id to the tgid, so that (rare)
+/// case finds no stash and is not reported.
+fn exec_exit(ctx: &TracePointContext) -> u32 {
+    let ret: i64 = match unsafe { ctx.read_at(16) } {
+        Ok(v) => v,
+        Err(_) => return 1,
+    };
+    let t = tid();
+    if ret == 0 {
+        if let Some(ev) = unsafe { EXEC_STASH.get(&t) } {
+            if EVENTS.output(ev, 0).is_err() {
+                dropped(KIND_EXECVE);
+            }
+        }
+    }
+    let _ = EXEC_STASH.remove(&t);
+    0
+}
+
 // ---------------------------------------------------------------------------
-// sys_enter_openat — file access, filtered in-kernel
+// Watched-path file hooks, filtered in-kernel against SENSITIVE_PATHS so the
+// firehose of file syscalls stays off the ring buffer. Paths relative to a
+// directory fd are not resolved (they are matched as written).
 //
-// Tracepoint format:
-//     field:int dfd;                     offset:16; size:8;
-//     field:const char * filename;       offset:24; size:8;
-//     field:int flags;                   offset:32; size:8;
-//
-// We read the first 64 bytes of the path, look it up in SENSITIVE_PATHS,
-// and drop the event early if there's no match. This keeps the firehose
-// of `openat`s off the ring buffer on a busy host.
+// Tracepoint layouts (each syscall argument is an 8-byte slot from 16):
+//   openat(dfd, filename, flags, mode)
+//   unlink(pathname)               unlinkat(dfd, pathname, flag)
+//   rename(old, new)               renameat(olddfd, old, newdfd, new)
+//   renameat2(olddfd, old, newdfd, new, flags)
+//   chmod(filename, mode)          fchmodat(dfd, filename, mode)
 // ---------------------------------------------------------------------------
+
+/// The watch flags of the user path at `ptr`, if it is watched.
+#[inline(always)]
+fn watch_flags(ptr: *const u8) -> Option<u8> {
+    if ptr.is_null() {
+        return None;
+    }
+    let mut key = Key::new((TRIE_PATH_LEN * 8) as u32, [0u8; TRIE_PATH_LEN]);
+    if unsafe { bpf_probe_read_user_str_bytes(ptr, &mut key.data) }.is_err() {
+        return None;
+    }
+    // A volatile read: with a plain `.copied()` LLVM dropped the load and
+    // the writes-only test that depends on it (seen in the bytecode), so
+    // writes-only paths reported every open.
+    SENSITIVE_PATHS
+        .get(&key)
+        .map(|v| unsafe { core::ptr::read_volatile(v as *const u8) })
+}
+
+#[inline(always)]
+fn watched(ptr: *const u8) -> bool {
+    watch_flags(ptr).is_some()
+}
 
 #[tracepoint]
 pub fn sys_enter_openat(ctx: TracePointContext) -> u32 {
@@ -230,40 +344,110 @@ pub fn sys_enter_openat(ctx: TracePointContext) -> u32 {
 fn try_openat(ctx: TracePointContext) -> Result<u32, i64> {
     let filename_ptr: *const u8 = unsafe { ctx.read_at(24)? };
     let flags: i32 = unsafe { ctx.read_at::<i64>(32)? as i32 };
-
-    // Read the prefix key for the map lookup.
-    let mut key: [u8; 64] = [0; 64];
-    let _ = unsafe { bpf_probe_read_user_str_bytes(filename_ptr, &mut key) };
-
-    // Skip paths not in the allowlist. An empty map drops everything;
-    // userspace populates it on startup (see loader::populate_sensitive_paths).
-    if unsafe { SENSITIVE_PATHS.get(&key) }.is_none() {
-        return Ok(0);
+    match watch_flags(filename_ptr) {
+        None => return Ok(0),
+        Some(f) if f & WATCH_WRITES_ONLY != 0 && flags & OPEN_WRITE_MASK == 0 => return Ok(0),
+        Some(_) => {}
     }
 
     let header = fill_header(&ctx, KIND_OPENAT);
-
     let mut entry = match EVENTS.reserve::<OpenatEvent>(0) {
         Some(e) => e,
-        None => return Ok(1),
+        None => {
+            dropped(KIND_OPENAT);
+            return Ok(1);
+        }
     };
-
     unsafe {
         let ev = entry.as_mut_ptr();
         (*ev).header = header;
         (*ev).flags = flags;
-
-        // Copy the prefix we already read, then pull the tail so userspace
-        // sees the full path if it's longer than 64 bytes.
-        (&mut (*ev).path)[..64].copy_from_slice(&key);
-        let tail = &mut (&mut (*ev).path)[64..];
-        let _ = bpf_probe_read_user_str_bytes(filename_ptr.add(64), tail);
-        // Defensive NUL-terminate at PATH_LEN-1.
+        (*ev).path = [0u8; PATH_LEN];
+        let _ = bpf_probe_read_user_str_bytes(filename_ptr, &mut (&mut (*ev).path)[..]);
         (*ev).path[PATH_LEN - 1] = 0;
     }
-
     entry.submit(0);
     Ok(0)
+}
+
+fn emit_fileop<C: EbpfContext>(ctx: &C, op: u32, arg: u32, p1: *const u8, p2: *const u8) -> u32 {
+    if !watched(p1) && !watched(p2) {
+        return 0;
+    }
+    let header = fill_header(ctx, KIND_FILEOP);
+    let mut entry = match EVENTS.reserve::<FileOpEvent>(0) {
+        Some(e) => e,
+        None => {
+            dropped(KIND_FILEOP);
+            return 1;
+        }
+    };
+    unsafe {
+        let ev = entry.as_mut_ptr();
+        (*ev).header = header;
+        (*ev).op = op;
+        (*ev).arg = arg;
+        (*ev).path = [0u8; FILENAME_LEN];
+        (*ev).path2 = [0u8; FILENAME_LEN];
+        if !p1.is_null() {
+            let _ = bpf_probe_read_user_str_bytes(p1, &mut (&mut (*ev).path)[..]);
+        }
+        if !p2.is_null() {
+            let _ = bpf_probe_read_user_str_bytes(p2, &mut (&mut (*ev).path2)[..]);
+        }
+    }
+    entry.submit(0);
+    0
+}
+
+/// Read syscall argument `n` (0-based) of a `syscalls/sys_enter_*` tracepoint.
+#[inline(always)]
+fn arg<T>(ctx: &TracePointContext, n: usize) -> Option<T> {
+    unsafe { ctx.read_at::<T>(16 + 8 * n).ok() }
+}
+
+#[inline(always)]
+fn uptr(ctx: &TracePointContext, n: usize) -> *const u8 {
+    arg::<u64>(ctx, n).unwrap_or(0) as *const u8
+}
+
+#[tracepoint]
+pub fn sys_enter_unlink(ctx: TracePointContext) -> u32 {
+    emit_fileop(&ctx, FILEOP_UNLINK, 0, uptr(&ctx, 0), core::ptr::null())
+}
+
+#[tracepoint]
+pub fn sys_enter_unlinkat(ctx: TracePointContext) -> u32 {
+    let flag = arg::<u64>(&ctx, 2).unwrap_or(0) as u32;
+    emit_fileop(&ctx, FILEOP_UNLINK, flag, uptr(&ctx, 1), core::ptr::null())
+}
+
+#[tracepoint]
+pub fn sys_enter_rename(ctx: TracePointContext) -> u32 {
+    emit_fileop(&ctx, FILEOP_RENAME, 0, uptr(&ctx, 0), uptr(&ctx, 1))
+}
+
+#[tracepoint]
+pub fn sys_enter_renameat(ctx: TracePointContext) -> u32 {
+    emit_fileop(&ctx, FILEOP_RENAME, 0, uptr(&ctx, 1), uptr(&ctx, 3))
+}
+
+#[tracepoint]
+pub fn sys_enter_renameat2(ctx: TracePointContext) -> u32 {
+    let flags = arg::<u64>(&ctx, 4).unwrap_or(0) as u32;
+    emit_fileop(&ctx, FILEOP_RENAME, flags, uptr(&ctx, 1), uptr(&ctx, 3))
+}
+
+#[tracepoint]
+pub fn sys_enter_chmod(ctx: TracePointContext) -> u32 {
+    let mode = arg::<u64>(&ctx, 1).unwrap_or(0) as u32;
+    emit_fileop(&ctx, FILEOP_CHMOD, mode, uptr(&ctx, 0), core::ptr::null())
+}
+
+#[tracepoint]
+pub fn sys_enter_fchmodat(ctx: TracePointContext) -> u32 {
+    let mode = arg::<u64>(&ctx, 2).unwrap_or(0) as u32;
+    emit_fileop(&ctx, FILEOP_CHMOD, mode, uptr(&ctx, 1), core::ptr::null())
 }
 
 // ---------------------------------------------------------------------------
@@ -318,7 +502,10 @@ fn try_tcp_connect_v4(ctx: ProbeContext) -> Result<u32, i64> {
 
     let mut entry = match EVENTS.reserve::<ConnectEvent>(0) {
         Some(e) => e,
-        None => return Ok(1),
+        None => {
+            dropped(KIND_CONNECT);
+            return Ok(1);
+        }
     };
 
     unsafe {
@@ -367,7 +554,10 @@ fn try_tcp_connect_v6(ctx: ProbeContext) -> Result<u32, i64> {
 
     let mut entry = match EVENTS.reserve::<ConnectEvent>(0) {
         Some(e) => e,
-        None => return Ok(1),
+        None => {
+            dropped(KIND_CONNECT);
+            return Ok(1);
+        }
     };
 
     unsafe {
@@ -387,39 +577,549 @@ fn try_tcp_connect_v6(ctx: ProbeContext) -> Result<u32, i64> {
 }
 
 // ---------------------------------------------------------------------------
-// setuid — uid change
-//
-// The `syscalls/sys_enter_setuid` tracepoint, like execve and openat: its
-// argument layout is stable on every architecture (`uid_t uid` in an
-// 8-byte slot at offset 16). A kprobe on the `__x64_sys_setuid` wrapper
-// receives a `struct pt_regs *` as its only argument, not the uid, so the
-// old kprobe fallback reported garbage uids.
+// setuid / setgid family. `syscalls/sys_enter_*` tracepoints: argument
+// layouts are stable on every architecture. (A kprobe on the
+// `__x64_sys_setuid` wrapper receives `struct pt_regs *`, not the uid.)
 // ---------------------------------------------------------------------------
 
-#[tracepoint]
-pub fn sys_enter_setuid(ctx: TracePointContext) -> u32 {
-    let new_uid: u64 = match unsafe { ctx.read_at(16) } {
-        Ok(v) => v,
-        Err(_) => return 1,
-    };
-    emit_setuid(&ctx, new_uid as u32)
-}
-
-fn emit_setuid<C: EbpfContext>(ctx: &C, new_uid: u32) -> u32 {
+fn emit_priv(ctx: &TracePointContext, op: u32, nargs: usize, gid: bool) -> u32 {
+    let mut ids = [u32::MAX; 3];
+    if nargs > 0 {
+        ids[0] = arg::<u64>(ctx, 0).unwrap_or(u64::MAX) as u32;
+    }
+    if nargs > 1 {
+        ids[1] = arg::<u64>(ctx, 1).unwrap_or(u64::MAX) as u32;
+    }
+    if nargs > 2 {
+        ids[2] = arg::<u64>(ctx, 2).unwrap_or(u64::MAX) as u32;
+    }
     let header = fill_header(ctx, KIND_SETUID);
     let mut entry = match EVENTS.reserve::<SetuidEvent>(0) {
         Some(e) => e,
-        None => return 1,
+        None => {
+            dropped(KIND_SETUID);
+            return 1;
+        }
     };
     unsafe {
         let ev = entry.as_mut_ptr();
         (*ev).header = header;
-        let uid_gid = bpf_get_current_uid_gid();
-        (*ev).old_uid = (uid_gid & 0xffff_ffff) as u32;
-        (*ev).new_uid = new_uid;
+        (*ev).op = op;
+        (*ev).old_id = if gid { header.gid } else { header.uid };
+        (*ev).ids = ids;
+        (*ev)._pad = 0;
     }
     entry.submit(0);
     0
+}
+
+#[tracepoint]
+pub fn sys_enter_setuid(ctx: TracePointContext) -> u32 {
+    emit_priv(&ctx, PRIV_SETUID, 1, false)
+}
+#[tracepoint]
+pub fn sys_enter_setreuid(ctx: TracePointContext) -> u32 {
+    emit_priv(&ctx, PRIV_SETREUID, 2, false)
+}
+#[tracepoint]
+pub fn sys_enter_setresuid(ctx: TracePointContext) -> u32 {
+    emit_priv(&ctx, PRIV_SETRESUID, 3, false)
+}
+#[tracepoint]
+pub fn sys_enter_setfsuid(ctx: TracePointContext) -> u32 {
+    emit_priv(&ctx, PRIV_SETFSUID, 1, false)
+}
+#[tracepoint]
+pub fn sys_enter_setgid(ctx: TracePointContext) -> u32 {
+    emit_priv(&ctx, PRIV_SETGID, 1, true)
+}
+#[tracepoint]
+pub fn sys_enter_setregid(ctx: TracePointContext) -> u32 {
+    emit_priv(&ctx, PRIV_SETREGID, 2, true)
+}
+#[tracepoint]
+pub fn sys_enter_setresgid(ctx: TracePointContext) -> u32 {
+    emit_priv(&ctx, PRIV_SETRESGID, 3, true)
+}
+#[tracepoint]
+pub fn sys_enter_setfsgid(ctx: TracePointContext) -> u32 {
+    emit_priv(&ctx, PRIV_SETFSGID, 1, true)
+}
+
+// ---------------------------------------------------------------------------
+// DNS
+//
+// The send/recv syscalls note their user buffer in a per-CPU slot (cheap:
+// no hash update on every send). `udp_sendmsg` then decides whether the
+// datagram goes to port 53 — from the kernel copy of the destination
+// (`msg->msg_name`, the first field of `struct msghdr`) or, for a
+// connected socket, `sk->__sk_common.skc_dport` (offset 12, unchanged
+// since 2.6) — and emits the query with the bytes from the slot. The
+// thread is then marked as waiting, and the replies it reads are emitted
+// as answers. Userspace parses both and drops anything that is not DNS.
+//
+// Resolvers that send with write()/read() (Go's built-in resolver) are
+// seen as a query to the server with no message bytes.
+//
+// User struct layouts (ABI-stable): msghdr { msg_name@0, msg_namelen@8,
+// msg_iov@16, ... }, iovec { base@0, len@8 }; mmsghdr starts with msghdr.
+// ---------------------------------------------------------------------------
+
+const DNS_PORT_BE: u16 = 53u16.to_be();
+
+#[inline(always)]
+fn stash(slot: &PerCpuArray<UserBuf>, ptr: u64, len: u64) {
+    if let Some(p) = slot.get_ptr_mut(0) {
+        unsafe {
+            (*p).tid = tid();
+            (*p).ptr = ptr;
+            (*p).len = len;
+        }
+    }
+}
+
+/// Port (network order) of a user sockaddr, or None.
+#[inline(always)]
+fn user_sockaddr_port(addr: u64) -> Option<u16> {
+    if addr == 0 {
+        return None;
+    }
+    unsafe { bpf_probe_read_user((addr + 2) as *const u16).ok() }
+}
+
+/// First iovec of a user msghdr: (base, len, msg_name).
+#[inline(always)]
+fn user_msghdr_iov(msg: u64) -> Option<(u64, u64, u64)> {
+    if msg == 0 {
+        return None;
+    }
+    unsafe {
+        let name: u64 = bpf_probe_read_user(msg as *const u64).ok()?;
+        let iov: u64 = bpf_probe_read_user((msg + 16) as *const u64).ok()?;
+        if iov == 0 {
+            return None;
+        }
+        let base: u64 = bpf_probe_read_user(iov as *const u64).ok()?;
+        let len: u64 = bpf_probe_read_user((iov + 8) as *const u64).ok()?;
+        Some((base, len, name))
+    }
+}
+
+// sendto(fd, buff, len, flags, addr, addr_len)
+#[tracepoint]
+pub fn sys_enter_sendto(ctx: TracePointContext) -> u32 {
+    let addr = arg::<u64>(&ctx, 4).unwrap_or(0);
+    if let Some(port) = user_sockaddr_port(addr) {
+        if port != DNS_PORT_BE {
+            return 0;
+        }
+    }
+    stash(&SEND_BUF, arg::<u64>(&ctx, 1).unwrap_or(0), arg::<u64>(&ctx, 2).unwrap_or(0));
+    0
+}
+
+fn stash_msghdr(ctx: &TracePointContext) -> u32 {
+    if let Some((base, len, name)) = user_msghdr_iov(arg::<u64>(ctx, 1).unwrap_or(0)) {
+        if let Some(port) = user_sockaddr_port(name) {
+            if port != DNS_PORT_BE {
+                return 0;
+            }
+        }
+        stash(&SEND_BUF, base, len);
+    }
+    0
+}
+
+// sendmsg(fd, msg, flags)
+#[tracepoint]
+pub fn sys_enter_sendmsg(ctx: TracePointContext) -> u32 {
+    stash_msghdr(&ctx)
+}
+
+// sendmmsg(fd, mmsg, vlen, flags) — the first message is enough: glibc
+// sends the A and AAAA queries for one name together.
+#[tracepoint]
+pub fn sys_enter_sendmmsg(ctx: TracePointContext) -> u32 {
+    stash_msghdr(&ctx)
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct KSockaddr {
+    family: u16,
+    port: u16,
+    addr4: u32,
+    _flow: u32,
+    addr6: [u8; 16],
+}
+
+#[kprobe]
+pub fn udp_sendmsg(ctx: ProbeContext) -> u32 {
+    udp_send(&ctx).unwrap_or(1)
+}
+
+#[kprobe]
+pub fn udpv6_sendmsg(ctx: ProbeContext) -> u32 {
+    udp_send(&ctx).unwrap_or(1)
+}
+
+fn udp_send(ctx: &ProbeContext) -> Result<u32, i64> {
+    let sk: u64 = ctx.arg(0).ok_or(1i64)?;
+    let msg: u64 = ctx.arg(1).ok_or(1i64)?;
+    let name: u64 = unsafe { bpf_probe_read_kernel(msg as *const u64)? };
+
+    let mut family: u16 = 0;
+    let mut daddr = [0u8; 16];
+    let port: u16 = if name != 0 {
+        let sa: KSockaddr = unsafe { bpf_probe_read_kernel(name as *const KSockaddr)? };
+        family = sa.family;
+        if family == 2 {
+            daddr[..4].copy_from_slice(&sa.addr4.to_ne_bytes());
+        } else if family == 10 {
+            // sockaddr_in6: port@2, flowinfo@4, addr@8
+            let a6: [u8; 16] = unsafe { bpf_probe_read_kernel((name + 8) as *const [u8; 16])? };
+            daddr = a6;
+        }
+        sa.port
+    } else {
+        // Connected socket: skc_daddr@0 (v4), skc_dport@12.
+        let p: u16 = unsafe { bpf_probe_read_kernel((sk + 12) as *const u16)? };
+        let a: u32 = unsafe { bpf_probe_read_kernel(sk as *const u32)? };
+        if a != 0 {
+            family = 2;
+            daddr[..4].copy_from_slice(&a.to_ne_bytes());
+        }
+        p
+    };
+    if port != DNS_PORT_BE {
+        return Ok(0);
+    }
+
+    let t = tid();
+    let mut entry = match EVENTS.reserve::<DnsEvent>(0) {
+        Some(e) => e,
+        None => {
+            dropped(KIND_DNS);
+            return Ok(1);
+        }
+    };
+    unsafe {
+        let ev = entry.as_mut_ptr();
+        (*ev).header = fill_header(ctx, KIND_DNS);
+        (*ev).direction = DNS_QUERY;
+        (*ev).family = family;
+        (*ev)._pad = [0; 6];
+        (*ev).daddr = daddr;
+        (*ev).len = 0;
+        (*ev).data = [0u8; DNS_LEN];
+        if let Some(b) = SEND_BUF.get_ptr_mut(0) {
+            if (*b).tid == t && (*b).ptr != 0 {
+                let mut n = (*b).len;
+                if n > DNS_LEN as u64 {
+                    n = DNS_LEN as u64;
+                }
+                if aya_ebpf::helpers::gen::bpf_probe_read_user(
+                    (*ev).data.as_mut_ptr() as *mut _,
+                    n as u32,
+                    (*b).ptr as *const _,
+                ) == 0
+                {
+                    (*ev).len = n as u32;
+                }
+                (*b).tid = 0;
+            }
+        }
+    }
+    entry.submit(0);
+
+    let waiting = unsafe { DNS_WAIT.get(&t) }.copied().unwrap_or(0);
+    let _ = DNS_WAIT.insert(&t, &(if waiting < 4 { waiting + 1 } else { 4 }), 0);
+    Ok(0)
+}
+
+// recvfrom(fd, ubuf, size, flags, addr, addr_len)
+#[tracepoint]
+pub fn sys_enter_recvfrom(ctx: TracePointContext) -> u32 {
+    if unsafe { DNS_WAIT.get(&tid()) }.is_none() {
+        return 0;
+    }
+    stash(&RECV_BUF, arg::<u64>(&ctx, 1).unwrap_or(0), arg::<u64>(&ctx, 2).unwrap_or(0));
+    0
+}
+
+// recvmsg(fd, msg, flags)
+#[tracepoint]
+pub fn sys_enter_recvmsg(ctx: TracePointContext) -> u32 {
+    if unsafe { DNS_WAIT.get(&tid()) }.is_none() {
+        return 0;
+    }
+    if let Some((base, len, _)) = user_msghdr_iov(arg::<u64>(&ctx, 1).unwrap_or(0)) {
+        stash(&RECV_BUF, base, len);
+    }
+    0
+}
+
+#[tracepoint]
+pub fn sys_exit_recvfrom(ctx: TracePointContext) -> u32 {
+    recv_exit(&ctx).unwrap_or(1)
+}
+
+#[tracepoint]
+pub fn sys_exit_recvmsg(ctx: TracePointContext) -> u32 {
+    recv_exit(&ctx).unwrap_or(1)
+}
+
+fn recv_exit(ctx: &TracePointContext) -> Result<u32, i64> {
+    let ret: i64 = unsafe { ctx.read_at(16)? };
+    let t = tid();
+    let b = match RECV_BUF.get_ptr_mut(0) {
+        Some(b) => b,
+        None => return Ok(0),
+    };
+    let (ptr, owner) = unsafe { ((*b).ptr, (*b).tid) };
+    if owner != t || ptr == 0 {
+        return Ok(0);
+    }
+    unsafe { (*b).tid = 0 };
+    if ret <= 0 {
+        return Ok(0);
+    }
+    let waiting = match unsafe { DNS_WAIT.get(&t) } {
+        Some(w) => *w,
+        None => return Ok(0),
+    };
+    if waiting <= 1 {
+        let _ = DNS_WAIT.remove(&t);
+    } else {
+        let _ = DNS_WAIT.insert(&t, &(waiting - 1), 0);
+    }
+
+    let mut entry = match EVENTS.reserve::<DnsEvent>(0) {
+        Some(e) => e,
+        None => {
+            dropped(KIND_DNS);
+            return Ok(1);
+        }
+    };
+    unsafe {
+        let ev = entry.as_mut_ptr();
+        (*ev).header = fill_header(ctx, KIND_DNS);
+        (*ev).direction = DNS_ANSWER;
+        (*ev).family = 0;
+        (*ev)._pad = [0; 6];
+        (*ev).daddr = [0u8; 16];
+        (*ev).len = 0;
+        (*ev).data = [0u8; DNS_LEN];
+        let mut n = ret as u64;
+        if n > DNS_LEN as u64 {
+            n = DNS_LEN as u64;
+        }
+        if aya_ebpf::helpers::gen::bpf_probe_read_user(
+            (*ev).data.as_mut_ptr() as *mut _,
+            n as u32,
+            ptr as *const _,
+        ) == 0
+        {
+            (*ev).len = n as u32;
+        }
+    }
+    entry.submit(0);
+    Ok(0)
+}
+
+// ---------------------------------------------------------------------------
+// Kernel operations: namespaces, mounts, ptrace, BPF loads, modules, memfd,
+// capabilities and writable+executable memory.
+// ---------------------------------------------------------------------------
+
+fn emit_kernel(
+    ctx: &TracePointContext,
+    op: u32,
+    args: [u64; 3],
+    s1: *const u8,
+    s2: *const u8,
+    s3: *const u8,
+) -> u32 {
+    let header = fill_header(ctx, KIND_KERNEL);
+    let mut entry = match EVENTS.reserve::<KernelEvent>(0) {
+        Some(e) => e,
+        None => {
+            dropped(KIND_KERNEL);
+            return 1;
+        }
+    };
+    unsafe {
+        let ev = entry.as_mut_ptr();
+        (*ev).header = header;
+        (*ev).op = op;
+        (*ev)._pad = 0;
+        (*ev).args = args;
+        (*ev).s1 = [0u8; KSTR_LEN];
+        (*ev).s2 = [0u8; KSTR_LEN];
+        (*ev).s3 = [0u8; 32];
+        if !s1.is_null() {
+            let _ = bpf_probe_read_user_str_bytes(s1, &mut (&mut (*ev).s1)[..]);
+        }
+        if !s2.is_null() {
+            let _ = bpf_probe_read_user_str_bytes(s2, &mut (&mut (*ev).s2)[..]);
+        }
+        if !s3.is_null() {
+            let _ = bpf_probe_read_user_str_bytes(s3, &mut (&mut (*ev).s3)[..]);
+        }
+    }
+    entry.submit(0);
+    0
+}
+
+const NUL: *const u8 = core::ptr::null();
+
+#[inline(always)]
+fn a(ctx: &TracePointContext, n: usize) -> u64 {
+    arg::<u64>(ctx, n).unwrap_or(0)
+}
+
+// setns(fd, nstype)
+#[tracepoint]
+pub fn sys_enter_setns(ctx: TracePointContext) -> u32 {
+    emit_kernel(&ctx, KOP_SETNS, [a(&ctx, 0), a(&ctx, 1), 0], NUL, NUL, NUL)
+}
+
+// unshare(flags)
+#[tracepoint]
+pub fn sys_enter_unshare(ctx: TracePointContext) -> u32 {
+    emit_kernel(&ctx, KOP_UNSHARE, [a(&ctx, 0), 0, 0], NUL, NUL, NUL)
+}
+
+// mount(dev_name, dir_name, type, flags, data)
+#[tracepoint]
+pub fn sys_enter_mount(ctx: TracePointContext) -> u32 {
+    emit_kernel(
+        &ctx,
+        KOP_MOUNT,
+        [a(&ctx, 3), 0, 0],
+        uptr(&ctx, 0),
+        uptr(&ctx, 1),
+        uptr(&ctx, 2),
+    )
+}
+
+// ptrace(request, pid, addr, data) — only requests that take control of
+// or write into another process; PEEK/GETREGS floods during a debug
+// session are left out.
+#[tracepoint]
+pub fn sys_enter_ptrace(ctx: TracePointContext) -> u32 {
+    let req = a(&ctx, 0);
+    // TRACEME, POKETEXT, POKEDATA, POKEUSER, SETREGS, ATTACH, SEIZE
+    if !matches!(req, 0 | 4 | 5 | 6 | 13 | 16 | 0x4206) {
+        return 0;
+    }
+    emit_kernel(&ctx, KOP_PTRACE, [req, a(&ctx, 1), 0], NUL, NUL, NUL)
+}
+
+// bpf(cmd, uattr, size) — program loads only (BPF_PROG_LOAD = 5). The
+// program type is the first u32 of the attr.
+#[tracepoint]
+pub fn sys_enter_bpf(ctx: TracePointContext) -> u32 {
+    if a(&ctx, 0) != 5 {
+        return 0;
+    }
+    let attr = a(&ctx, 1);
+    let prog_type: u32 = if attr != 0 {
+        unsafe { bpf_probe_read_user(attr as *const u32) }.unwrap_or(0)
+    } else {
+        0
+    };
+    emit_kernel(&ctx, KOP_BPF_PROG_LOAD, [prog_type as u64, 0, 0], NUL, NUL, NUL)
+}
+
+// init_module(umod, len, uargs)
+#[tracepoint]
+pub fn sys_enter_init_module(ctx: TracePointContext) -> u32 {
+    emit_kernel(&ctx, KOP_INIT_MODULE, [a(&ctx, 1), 0, 0], uptr(&ctx, 2), NUL, NUL)
+}
+
+// finit_module(fd, uargs, flags)
+#[tracepoint]
+pub fn sys_enter_finit_module(ctx: TracePointContext) -> u32 {
+    emit_kernel(
+        &ctx,
+        KOP_FINIT_MODULE,
+        [a(&ctx, 0), a(&ctx, 2), 0],
+        uptr(&ctx, 1),
+        NUL,
+        NUL,
+    )
+}
+
+// delete_module(name, flags)
+#[tracepoint]
+pub fn sys_enter_delete_module(ctx: TracePointContext) -> u32 {
+    emit_kernel(&ctx, KOP_DELETE_MODULE, [a(&ctx, 1), 0, 0], uptr(&ctx, 0), NUL, NUL)
+}
+
+// memfd_create(uname, flags)
+#[tracepoint]
+pub fn sys_enter_memfd_create(ctx: TracePointContext) -> u32 {
+    emit_kernel(&ctx, KOP_MEMFD_CREATE, [a(&ctx, 1), 0, 0], uptr(&ctx, 0), NUL, NUL)
+}
+
+// capset(header, data) — data is two __user_cap_data_struct
+// { effective, permitted, inheritable } (u32 each) for 64-bit caps.
+#[tracepoint]
+pub fn sys_enter_capset(ctx: TracePointContext) -> u32 {
+    let data = a(&ctx, 1);
+    if data == 0 {
+        return 0;
+    }
+    let read = |off: u64| -> u64 {
+        unsafe { bpf_probe_read_user((data + off) as *const u32) }.unwrap_or(0) as u64
+    };
+    let effective = read(0) | (read(12) << 32);
+    let permitted = read(4) | (read(16) << 32);
+    emit_kernel(&ctx, KOP_CAPSET, [effective, permitted, 0], NUL, NUL, NUL)
+}
+
+const PROT_WRITE: u64 = 0x2;
+const PROT_EXEC: u64 = 0x4;
+const MAP_ANONYMOUS: u64 = 0x20;
+
+/// Only the first writable+executable mapping per process: JIT runtimes
+/// (JVM, V8, .NET) make many, and one is enough to know it happens.
+#[inline(always)]
+fn first_rwx() -> bool {
+    let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
+    if unsafe { RWX_SEEN.get(&tgid) }.is_some() {
+        return false;
+    }
+    let _ = RWX_SEEN.insert(&tgid, &1, 0);
+    true
+}
+
+// mmap(addr, len, prot, flags, fd, off)
+#[tracepoint]
+pub fn sys_enter_mmap(ctx: TracePointContext) -> u32 {
+    let prot = a(&ctx, 2);
+    let flags = a(&ctx, 3);
+    if prot & (PROT_WRITE | PROT_EXEC) != (PROT_WRITE | PROT_EXEC) || flags & MAP_ANONYMOUS == 0 {
+        return 0;
+    }
+    if !first_rwx() {
+        return 0;
+    }
+    emit_kernel(&ctx, KOP_RWX_MMAP, [prot, flags, a(&ctx, 1)], NUL, NUL, NUL)
+}
+
+// mprotect(start, len, prot)
+#[tracepoint]
+pub fn sys_enter_mprotect(ctx: TracePointContext) -> u32 {
+    let prot = a(&ctx, 2);
+    if prot & (PROT_WRITE | PROT_EXEC) != (PROT_WRITE | PROT_EXEC) {
+        return 0;
+    }
+    if !first_rwx() {
+        return 0;
+    }
+    emit_kernel(&ctx, KOP_RWX_MPROTECT, [prot, 0, a(&ctx, 1)], NUL, NUL, NUL)
 }
 
 // ---------------------------------------------------------------------------
@@ -484,7 +1184,10 @@ pub fn sched_process_exit(ctx: TracePointContext) -> u32 {
             (*entry.as_mut_ptr()).header = header;
         }
         entry.submit(0);
+    } else {
+        dropped(KIND_EXIT);
     }
+    let _ = RWX_SEEN.remove(&tgid);
     let _ = PROCS.remove(&tgid);
     0
 }

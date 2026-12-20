@@ -1,12 +1,12 @@
 //! eBPF program loading + ring-buffer consumption.
 //!
-//! Loads the compiled BPF object, attaches the four v1 programs, wires a
-//! `RingBuf` to an `AsyncFd`, and forwards decoded events to the shipper.
+//! Loads the compiled BPF object, attaches the programs, wires a `RingBuf`
+//! to an `AsyncFd`, and forwards decoded events to the shipper.
 //!
-//! Attach failures short-circuit the agent: if we can't load `execve`
-//! we've got nothing useful to observe. Individual program failures for
-//! the secondary hooks (connect / openat / setuid / lineage) are logged but
-//! do not stop the agent.
+//! Attach failures short-circuit the agent only for `execve`: without it
+//! we've got nothing useful to observe. Every other hook is optional — a
+//! syscall missing on this architecture (x86-only `rename`, `chmod`, ...)
+//! or kernel is logged, reported in the batch's `sensor` block, and skipped.
 //!
 //! Lineage start-up order matters: tracepoint offsets go into `CONFIG` and
 //! every running process goes into `PROCS` before `task_newtask` attaches,
@@ -15,8 +15,13 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use anyhow::{Context, Result};
+use std::collections::BTreeMap;
+
 use aya::{
-    maps::{Array as AyaArray, HashMap as AyaHashMap, RingBuf},
+    maps::{
+        lpm_trie::{Key as TrieKey, LpmTrie},
+        Array as AyaArray, HashMap as AyaHashMap, MapData, PerCpuArray, RingBuf,
+    },
     programs::{KProbe, TracePoint},
     Ebpf,
 };
@@ -26,18 +31,16 @@ use tokio::io::unix::AsyncFd;
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
-use softguard_agent_common::{
-    ConnectEvent, EventHeader, ExecveEvent, ExitEvent, OpenatEvent, SetuidEvent,
-    CFG_NEWTASK_FLAGS_OFF, CFG_NEWTASK_PID_OFF, KIND_CONNECT, KIND_EXECVE, KIND_EXIT, KIND_OPENAT,
-    KIND_SETUID,
-};
+use softguard_agent_common::*;
 
 use crate::config::Config;
 use crate::identity::{Exec, Identity};
 use crate::ocsf::{
     cstring_from_bytes, FileCtx, IngestEvent, NetworkCtx, UserCtx, CLASS_AUTHENTICATION,
-    CLASS_FILE_ACTIVITY, CLASS_NETWORK_ACTIVITY, CLASS_PROCESS_ACTIVITY,
+    CLASS_DNS_ACTIVITY, CLASS_FILE_ACTIVITY, CLASS_KERNEL_ACTIVITY, CLASS_NETWORK_ACTIVITY,
+    CLASS_PROCESS_ACTIVITY,
 };
+use crate::sensor;
 use crate::shipper::Shipper;
 
 pub async fn spawn(
@@ -57,45 +60,38 @@ pub async fn spawn(
     // adding noise. Re-introduce when we want in-kernel println-style
     // debugging during BPF iteration.
 
-    // Populate the SENSITIVE_PATHS BPF map *before* attaching openat so the
-    // kernel-side filter has a non-empty allowlist from the first syscall.
+    // Populate the SENSITIVE_PATHS trie *before* attaching the file hooks
+    // so the kernel-side filter is complete from the first syscall.
     if let Err(err) = populate_sensitive_paths(&mut ebpf) {
-        warn!(error = ?err, "populating SENSITIVE_PATHS failed — openat will drop everything");
+        warn!(error = ?err, "populating SENSITIVE_PATHS failed — file hooks will drop everything");
     }
 
-    // Required: execve.
-    attach_tracepoint(
-        &mut ebpf,
-        "sys_enter_execve",
-        "syscalls",
-        "sys_enter_execve",
-    )
-    .context("attaching sys_enter_execve")?;
+    // Required: execve (the exit half emits the event).
+    for name in ["sys_exit_execve", "sys_enter_execve"] {
+        attach_tracepoint(&mut ebpf, name, "syscalls", name)
+            .with_context(|| format!("attaching {name}"))?;
+        sensor::hook_attached(name);
+    }
 
     // Optional hooks. Log and continue on failure — a broken secondary
     // hook shouldn't take down a live agent.
-    if let Err(err) = attach_tracepoint(
-        &mut ebpf,
-        "sys_enter_openat",
-        "syscalls",
-        "sys_enter_openat",
-    ) {
-        warn!(error = ?err, "attach sys_enter_openat failed");
+    for name in OPTIONAL_SYSCALL_TRACEPOINTS {
+        match attach_tracepoint(&mut ebpf, name, "syscalls", name) {
+            Ok(()) => sensor::hook_attached(name),
+            Err(err) => {
+                warn!(hook = name, error = %err, "optional hook not attached");
+                sensor::hook_missing(name, &err.to_string());
+            }
+        }
     }
-    if let Err(err) = attach_kprobe(&mut ebpf, "tcp_v4_connect", "tcp_v4_connect") {
-        warn!(error = ?err, "attach tcp_v4_connect failed");
-    }
-    if let Err(err) = attach_kprobe(&mut ebpf, "tcp_v6_connect", "tcp_v6_connect") {
-        warn!(error = ?err, "attach tcp_v6_connect failed");
-    }
-
-    if let Err(err) = attach_tracepoint(
-        &mut ebpf,
-        "sys_enter_setuid",
-        "syscalls",
-        "sys_enter_setuid",
-    ) {
-        warn!(error = ?err, "attach sys_enter_setuid failed");
+    for name in OPTIONAL_KPROBES {
+        match attach_kprobe(&mut ebpf, name, name) {
+            Ok(()) => sensor::hook_attached(name),
+            Err(err) => {
+                warn!(hook = name, error = %err, "optional hook not attached");
+                sensor::hook_missing(name, &err.to_string());
+            }
+        }
     }
 
     // Lineage: offsets, then seed, then hooks.
@@ -106,19 +102,38 @@ pub async fn spawn(
                 Ok(n) => info!(processes = n, "seeded process table"),
                 Err(err) => warn!(error = ?err, "seeding PROCS failed — lineage starts empty"),
             }
-            if let Err(err) = attach_tracepoint(&mut ebpf, "task_newtask", "task", "task_newtask") {
-                warn!(error = ?err, "attach task_newtask failed — no kernel lineage");
+            match attach_tracepoint(&mut ebpf, "task_newtask", "task", "task_newtask") {
+                Ok(()) => sensor::hook_attached("task_newtask"),
+                Err(err) => {
+                    warn!(error = ?err, "attach task_newtask failed — no kernel lineage");
+                    sensor::hook_missing("task_newtask", &err.to_string());
+                }
             }
         }
         Err(err) => warn!(error = ?err, "task_newtask format unreadable — no kernel lineage"),
     }
-    if let Err(err) = attach_tracepoint(
+    match attach_tracepoint(
         &mut ebpf,
         "sched_process_exit",
         "sched",
         "sched_process_exit",
     ) {
-        warn!(error = ?err, "attach sched_process_exit failed");
+        Ok(()) => sensor::hook_attached("sched_process_exit"),
+        Err(err) => {
+            warn!(error = ?err, "attach sched_process_exit failed");
+            sensor::hook_missing("sched_process_exit", &err.to_string());
+        }
+    }
+
+    // Kernel-side drop counters, summed across CPUs every 30 s.
+    match ebpf
+        .take_map("DROPS")
+        .map(PerCpuArray::<MapData, u64>::try_from)
+    {
+        Some(Ok(drops)) => {
+            tokio::spawn(drop_counter_loop(drops));
+        }
+        _ => warn!("DROPS map unavailable — dropped events will not be counted"),
     }
 
     // Wire the ring buffer and spawn the consumer.
@@ -162,46 +177,173 @@ fn attach_kprobe(ebpf: &mut Ebpf, program: &str, symbol: &str) -> Result<()> {
     Ok(())
 }
 
-/// Paths that trigger an openat event. Populated into the kernel-side
-/// `SENSITIVE_PATHS` map before we attach the tracepoint so no
-/// interesting syscalls slip through during startup.
-///
-/// v1 uses exact matching on the first 64 bytes (NUL-padded). Prefix
-/// matching (e.g. `/etc/cron.*/*`) lands in v1.5 via an LPM_TRIE map.
-const SENSITIVE_PATHS: &[&str] = &[
-    "/etc/shadow",
-    "/etc/gshadow",
-    "/etc/sudoers",
-    "/etc/passwd",
-    "/etc/cron.allow",
-    "/etc/cron.deny",
-    "/etc/ld.so.preload",
-    "/etc/hosts",
-    "/root/.ssh/authorized_keys",
-    "/root/.ssh/id_rsa",
-    "/root/.ssh/id_ed25519",
-    "/root/.bash_history",
-    "/proc/self/exe",
-    "/proc/self/maps",
-    "/proc/kallsyms",
+/// Syscall tracepoints attached when present; the BPF program has the
+/// same name as the tracepoint. Some do not exist on every architecture
+/// (arm64 has no `rename`, `unlink`, `chmod`).
+const OPTIONAL_SYSCALL_TRACEPOINTS: &[&str] = &[
+    "sys_exit_execveat",
+    "sys_enter_execveat",
+    "sys_enter_openat",
+    "sys_enter_unlink",
+    "sys_enter_unlinkat",
+    "sys_enter_rename",
+    "sys_enter_renameat",
+    "sys_enter_renameat2",
+    "sys_enter_chmod",
+    "sys_enter_fchmodat",
+    "sys_enter_setuid",
+    "sys_enter_setreuid",
+    "sys_enter_setresuid",
+    "sys_enter_setfsuid",
+    "sys_enter_setgid",
+    "sys_enter_setregid",
+    "sys_enter_setresgid",
+    "sys_enter_setfsgid",
+    "sys_enter_sendto",
+    "sys_enter_sendmsg",
+    "sys_enter_sendmmsg",
+    "sys_enter_recvfrom",
+    "sys_enter_recvmsg",
+    "sys_exit_recvfrom",
+    "sys_exit_recvmsg",
+    "sys_enter_setns",
+    "sys_enter_unshare",
+    "sys_enter_mount",
+    "sys_enter_ptrace",
+    "sys_enter_bpf",
+    "sys_enter_init_module",
+    "sys_enter_finit_module",
+    "sys_enter_delete_module",
+    "sys_enter_memfd_create",
+    "sys_enter_capset",
+    "sys_enter_mmap",
+    "sys_enter_mprotect",
 ];
+
+const OPTIONAL_KPROBES: &[&str] = &[
+    "tcp_v4_connect",
+    "tcp_v6_connect",
+    "udp_sendmsg",
+    "udpv6_sendmsg",
+];
+
+/// How a watched path is matched and which opens are reported.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Watch {
+    /// This exact path; every open.
+    Exact,
+    /// This exact path; opens for writing only.
+    ExactWrites,
+    /// Everything under this directory (trailing slash); every open.
+    Under,
+    /// Everything under this directory; opens for writing only.
+    UnderWrites,
+}
+
+/// Paths the file hooks report. Credentials report every open (reading
+/// them is the attack); persistence locations and files every process
+/// reads (`/etc/passwd`) report writes only. Renames, unlinks and chmods
+/// of any of them are always reported.
+const SENSITIVE_PATHS: &[(&str, Watch)] = &[
+    // Credentials and secrets.
+    ("/etc/shadow", Watch::Exact),
+    ("/etc/gshadow", Watch::Exact),
+    ("/etc/sudoers", Watch::Exact),
+    ("/etc/ssh/ssh_host_rsa_key", Watch::Exact),
+    ("/etc/ssh/ssh_host_ed25519_key", Watch::Exact),
+    ("/etc/ssh/ssh_host_ecdsa_key", Watch::Exact),
+    ("/root/.ssh/", Watch::Under),
+    ("/root/.aws/", Watch::Under),
+    ("/root/.kube/", Watch::Under),
+    ("/root/.docker/", Watch::Under),
+    ("/root/.azure/", Watch::Under),
+    ("/root/.config/gcloud/", Watch::Under),
+    ("/root/.bash_history", Watch::Exact),
+    ("/var/run/secrets/", Watch::Under),
+    ("/run/secrets/", Watch::Under),
+    ("/etc/kubernetes/pki/", Watch::Under),
+    ("/proc/self/environ", Watch::Exact),
+    ("/proc/kallsyms", Watch::Exact),
+    ("/proc/kcore", Watch::Exact),
+    ("/dev/mem", Watch::Exact),
+    ("/dev/kmem", Watch::Exact),
+    // Accounts and name resolution: read by nearly everything.
+    ("/etc/passwd", Watch::ExactWrites),
+    ("/etc/group", Watch::ExactWrites),
+    ("/etc/hosts", Watch::ExactWrites),
+    ("/etc/resolv.conf", Watch::ExactWrites),
+    ("/etc/sudoers.d/", Watch::UnderWrites),
+    ("/etc/pam.d/", Watch::UnderWrites),
+    ("/etc/security/", Watch::UnderWrites),
+    ("/etc/ssh/sshd_config", Watch::ExactWrites),
+    ("/root/.ssh/authorized_keys", Watch::Exact),
+    // Persistence.
+    ("/etc/crontab", Watch::ExactWrites),
+    ("/etc/cron.allow", Watch::ExactWrites),
+    ("/etc/cron.deny", Watch::ExactWrites),
+    ("/etc/cron.d/", Watch::UnderWrites),
+    ("/etc/cron.hourly/", Watch::UnderWrites),
+    ("/etc/cron.daily/", Watch::UnderWrites),
+    ("/etc/cron.weekly/", Watch::UnderWrites),
+    ("/etc/cron.monthly/", Watch::UnderWrites),
+    ("/var/spool/cron/", Watch::UnderWrites),
+    ("/etc/systemd/system/", Watch::UnderWrites),
+    ("/lib/systemd/system/", Watch::UnderWrites),
+    ("/usr/lib/systemd/system/", Watch::UnderWrites),
+    ("/etc/init.d/", Watch::UnderWrites),
+    ("/etc/rc.local", Watch::ExactWrites),
+    ("/etc/profile", Watch::ExactWrites),
+    ("/etc/profile.d/", Watch::UnderWrites),
+    ("/etc/bash.bashrc", Watch::ExactWrites),
+    ("/etc/environment", Watch::ExactWrites),
+    ("/root/.bashrc", Watch::ExactWrites),
+    ("/root/.profile", Watch::ExactWrites),
+    ("/root/.bash_profile", Watch::ExactWrites),
+    ("/etc/udev/rules.d/", Watch::UnderWrites),
+    ("/etc/modules-load.d/", Watch::UnderWrites),
+    ("/etc/ld.so.preload", Watch::ExactWrites),
+    ("/etc/ld.so.conf", Watch::ExactWrites),
+    ("/etc/ld.so.conf.d/", Watch::UnderWrites),
+    // Container breakout surface: writing the runtime binary through
+    // /proc/self/exe (CVE-2019-5736) and the host's kernel interfaces.
+    ("/proc/self/exe", Watch::ExactWrites),
+    ("/proc/sysrq-trigger", Watch::ExactWrites),
+    ("/proc/sys/kernel/core_pattern", Watch::ExactWrites),
+    ("/sys/kernel/uevent_helper", Watch::ExactWrites),
+    ("/boot/", Watch::UnderWrites),
+];
+
+/// Trie key for a watched path: exact paths include their NUL terminator
+/// so they cannot match as a prefix of a longer name.
+fn trie_key(path: &str, watch: Watch) -> Option<(TrieKey<[u8; TRIE_PATH_LEN]>, u8)> {
+    let bytes = path.as_bytes();
+    let exact = matches!(watch, Watch::Exact | Watch::ExactWrites);
+    let len = bytes.len() + usize::from(exact);
+    if len > TRIE_PATH_LEN {
+        return None;
+    }
+    let mut data = [0u8; TRIE_PATH_LEN];
+    data[..bytes.len()].copy_from_slice(bytes);
+    let flags = match watch {
+        Watch::ExactWrites | Watch::UnderWrites => WATCH_WRITES_ONLY,
+        _ => 0,
+    };
+    Some((TrieKey::new((len * 8) as u32, data), flags))
+}
 
 fn populate_sensitive_paths(ebpf: &mut Ebpf) -> Result<()> {
     let map = ebpf
         .map_mut("SENSITIVE_PATHS")
         .context("SENSITIVE_PATHS map not present in BPF object")?;
-    let mut map: AyaHashMap<_, [u8; 64], u8> = AyaHashMap::try_from(map)?;
+    let mut map: LpmTrie<_, [u8; TRIE_PATH_LEN], u8> = LpmTrie::try_from(map)?;
 
     let mut count = 0usize;
-    for path in SENSITIVE_PATHS {
-        let bytes = path.as_bytes();
-        if bytes.len() > 63 {
-            warn!(%path, "skipping — exceeds 63-byte key limit");
+    for (path, watch) in SENSITIVE_PATHS {
+        let Some((key, flags)) = trie_key(path, *watch) else {
+            warn!(%path, "skipping — longer than the trie key");
             continue;
-        }
-        let mut key = [0u8; 64];
-        key[..bytes.len()].copy_from_slice(bytes);
-        if let Err(err) = map.insert(&key, &1u8, 0) {
+        };
+        if let Err(err) = map.insert(&key, &flags, 0) {
             warn!(%path, error=?err, "inserting into SENSITIVE_PATHS failed");
         } else {
             count += 1;
@@ -213,6 +355,51 @@ fn populate_sensitive_paths(ebpf: &mut Ebpf) -> Result<()> {
         "populated SENSITIVE_PATHS"
     );
     Ok(())
+}
+
+fn kind_name(kind: u32) -> Option<&'static str> {
+    Some(match kind {
+        KIND_EXECVE => "exec",
+        KIND_CONNECT => "connect",
+        KIND_OPENAT => "open",
+        KIND_SETUID => "privilege",
+        KIND_EXIT => "exit",
+        KIND_FILEOP => "file_op",
+        KIND_DNS => "dns",
+        KIND_KERNEL => "kernel",
+        _ => return None,
+    })
+}
+
+async fn drop_counter_loop(drops: PerCpuArray<MapData, u64>) {
+    let mut last_total = 0u64;
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+    loop {
+        tick.tick().await;
+        let mut totals = BTreeMap::new();
+        let mut total = 0u64;
+        for kind in 0..DROP_SLOTS {
+            let Ok(per_cpu) = drops.get(&kind, 0) else {
+                continue;
+            };
+            let n: u64 = per_cpu.iter().sum();
+            if n > 0 {
+                total += n;
+                let name = kind_name(kind)
+                    .map(str::to_string)
+                    .unwrap_or(format!("kind-{kind}"));
+                totals.insert(name, n);
+            }
+        }
+        if total > last_total {
+            warn!(
+                dropped = total - last_total,
+                "ring buffer full — events dropped in the kernel"
+            );
+            last_total = total;
+        }
+        sensor::set_dropped(totals);
+    }
 }
 
 async fn consume_loop(
@@ -248,6 +435,7 @@ async fn consume_loop(
                     }
                 }
                 Ok(ev) => shipper.enqueue(ev).await,
+                Err(err) if err.to_string() == SKIP => {}
                 Err(err) => warn!(error = ?err, bytes = entry.len(), "event decode failed"),
             }
         }
@@ -456,6 +644,8 @@ fn base_event(
         network: None,
         file: None,
         privilege_change: None,
+        dns: None,
+        kernel: None,
         metadata: None,
     }
 }
@@ -471,19 +661,31 @@ fn decode(bytes: &[u8], identity: &mut Identity) -> Result<IngestEvent> {
             let ev = read_event::<ExecveEvent>(bytes)?;
             // Prefer the kernel-captured argv: it is what was actually
             // exec'd. The lineage table falls back to /proc/<pid>/cmdline.
+            let filename = cstring_from_bytes(&ev.filename);
+            let fileless = is_fileless(filename.as_deref(), ev.flags);
             let exec = Exec {
-                binary: cstring_from_bytes(&ev.filename),
+                binary: filename,
                 args: assemble_argv(&ev),
             };
-            Ok(base_event(
+            let mut out = base_event(
                 &ev.header,
                 identity,
                 Some(exec),
                 "process",
                 CLASS_PROCESS_ACTIVITY,
                 1,
-                "execve",
-            ))
+                if ev.dirfd == -100 && ev.flags == 0 {
+                    "execve"
+                } else {
+                    "execveat"
+                },
+            );
+            if fileless {
+                if let Some(p) = out.process.as_mut() {
+                    p.fileless = Some(true);
+                }
+            }
+            Ok(out)
         }
         KIND_EXIT => {
             let ev = read_event::<ExitEvent>(bytes)?;
@@ -537,11 +739,90 @@ fn decode(bytes: &[u8], identity: &mut Identity) -> Result<IngestEvent> {
             out.file = Some(FileCtx {
                 path: cstring_from_bytes(&ev.path),
                 flags: Some(format_openat_flags(ev.flags)),
+                ..Default::default()
             });
+            Ok(out)
+        }
+        KIND_FILEOP => {
+            let ev = read_event::<FileOpEvent>(bytes)?;
+            let action = match ev.op {
+                FILEOP_RENAME => "rename",
+                FILEOP_UNLINK => "unlink",
+                FILEOP_CHMOD => "chmod",
+                other => anyhow::bail!("unknown file op {other}"),
+            };
+            let mut out = base_event(
+                &ev.header,
+                identity,
+                None,
+                "file",
+                CLASS_FILE_ACTIVITY,
+                match ev.op {
+                    FILEOP_RENAME => 5,
+                    FILEOP_UNLINK => 4,
+                    _ => 6,
+                },
+                action,
+            );
+            out.file = Some(FileCtx {
+                path: cstring_from_bytes(&ev.path),
+                target_path: cstring_from_bytes(&ev.path2),
+                mode: (ev.op == FILEOP_CHMOD).then(|| format!("{:o}", ev.arg & 0o7777)),
+                flags: None,
+            });
+            Ok(out)
+        }
+        KIND_DNS => {
+            let ev = read_event::<DnsEvent>(bytes)?;
+            let len = (ev.len as usize).min(ev.data.len());
+            let msg = crate::dns::parse(&ev.data[..len]);
+            let answer = ev.direction == DNS_ANSWER;
+            // An answer that is not DNS (the thread read something else
+            // after its query) is not an event.
+            if answer && msg.as_ref().is_none_or(|m| !m.response) {
+                anyhow::bail!(SKIP);
+            }
+            if !answer && len > 0 && msg.as_ref().is_none_or(|m| m.response) {
+                anyhow::bail!(SKIP);
+            }
+            let mut out = base_event(
+                &ev.header,
+                identity,
+                None,
+                "dns",
+                CLASS_DNS_ACTIVITY,
+                if answer { 2 } else { 1 },
+                if answer { "answer" } else { "query" },
+            );
+            if !answer {
+                out.network = Some(NetworkCtx {
+                    destination_ip: ip_from_family(ev.family, &ev.daddr),
+                    destination_port: Some(53),
+                    protocol: Some("udp".into()),
+                    ..Default::default()
+                });
+            }
+            out.dns = msg;
+            Ok(out)
+        }
+        KIND_KERNEL => {
+            let ev = read_event::<KernelEvent>(bytes)?;
+            let (action, details) = kernel_details(&ev);
+            let mut out = base_event(
+                &ev.header,
+                identity,
+                None,
+                "kernel",
+                CLASS_KERNEL_ACTIVITY,
+                1,
+                action,
+            );
+            out.kernel = Some(details);
             Ok(out)
         }
         KIND_SETUID => {
             let ev = read_event::<SetuidEvent>(bytes)?;
+            let (action, change) = privilege_change(&ev);
             let mut out = base_event(
                 &ev.header,
                 identity,
@@ -549,15 +830,199 @@ fn decode(bytes: &[u8], identity: &mut Identity) -> Result<IngestEvent> {
                 "privilege",
                 CLASS_AUTHENTICATION,
                 1,
-                "setuid",
+                action,
             );
-            out.privilege_change = Some(json!({
-                "from_uid": ev.old_uid,
-                "to_uid":   ev.new_uid,
-            }));
+            out.privilege_change = Some(change);
             Ok(out)
         }
         other => anyhow::bail!("unknown event kind {other}"),
+    }
+}
+
+/// Decode error text for events that are deliberately not reported.
+pub(crate) const SKIP: &str = "not reported";
+
+/// Exec of a file descriptor (`execveat(fd, "", ..., AT_EMPTY_PATH)`,
+/// fexecve's `/proc/self/fd/N` or `/dev/fd/N`) or of a memfd.
+fn is_fileless(filename: Option<&str>, flags: u32) -> bool {
+    const AT_EMPTY_PATH: u32 = 0x1000;
+    let f = filename.unwrap_or("");
+    (flags & AT_EMPTY_PATH != 0 && f.is_empty())
+        || f.starts_with("/proc/self/fd/")
+        || f.starts_with("/dev/fd/")
+        || f.starts_with("/memfd:")
+}
+
+/// `u32::MAX` is "unchanged" (-1) in the setre*/setres* calls.
+fn id_arg(v: u32) -> Option<u32> {
+    (v != u32::MAX).then_some(v)
+}
+
+/// Action name and `privilege_change` for a setuid-family call. `to_uid`
+/// is the effective id after the call when the call sets it (falling back
+/// to the real id for setreuid/setresuid with an unchanged effective id).
+fn privilege_change(ev: &SetuidEvent) -> (&'static str, serde_json::Value) {
+    let [a, b, c] = ev.ids;
+    let (action, gid) = match ev.op {
+        PRIV_SETUID => ("setuid", false),
+        PRIV_SETREUID => ("setreuid", false),
+        PRIV_SETRESUID => ("setresuid", false),
+        PRIV_SETFSUID => ("setfsuid", false),
+        PRIV_SETGID => ("setgid", true),
+        PRIV_SETREGID => ("setregid", true),
+        PRIV_SETRESGID => ("setresgid", true),
+        PRIV_SETFSGID => ("setfsgid", true),
+        _ => ("setuid", false),
+    };
+    let target = match ev.op {
+        PRIV_SETREUID | PRIV_SETREGID | PRIV_SETRESUID | PRIV_SETRESGID => id_arg(b).or(id_arg(a)),
+        _ => id_arg(a),
+    };
+    let mut v = serde_json::Map::new();
+    let (from_key, to_key) = if gid {
+        ("from_gid", "to_gid")
+    } else {
+        ("from_uid", "to_uid")
+    };
+    v.insert(from_key.into(), json!(ev.old_id));
+    if let Some(t) = target {
+        v.insert(to_key.into(), json!(t));
+    }
+    match ev.op {
+        PRIV_SETREUID | PRIV_SETREGID => {
+            v.insert("real".into(), json!(id_arg(a)));
+            v.insert("effective".into(), json!(id_arg(b)));
+        }
+        PRIV_SETRESUID | PRIV_SETRESGID => {
+            v.insert("real".into(), json!(id_arg(a)));
+            v.insert("effective".into(), json!(id_arg(b)));
+            v.insert("saved".into(), json!(id_arg(c)));
+        }
+        _ => {}
+    }
+    (action, serde_json::Value::Object(v))
+}
+
+/// Names of the namespace bits in an unshare/setns/clone flags word.
+fn namespace_names(flags: u64) -> Vec<&'static str> {
+    const NS: &[(u64, &str)] = &[
+        (0x0002_0000, "mnt"),
+        (0x0200_0000, "cgroup"),
+        (0x0400_0000, "uts"),
+        (0x0800_0000, "ipc"),
+        (0x1000_0000, "user"),
+        (0x2000_0000, "pid"),
+        (0x4000_0000, "net"),
+        (0x0000_0080, "time"),
+    ];
+    NS.iter()
+        .filter(|(bit, _)| flags & bit != 0)
+        .map(|(_, n)| *n)
+        .collect()
+}
+
+fn ptrace_request(r: u64) -> String {
+    match r {
+        0 => "TRACEME".into(),
+        4 => "POKETEXT".into(),
+        5 => "POKEDATA".into(),
+        6 => "POKEUSER".into(),
+        13 => "SETREGS".into(),
+        16 => "ATTACH".into(),
+        0x4206 => "SEIZE".into(),
+        o => format!("{o}"),
+    }
+}
+
+/// Capability names set in a 64-bit capability mask (the ones attackers
+/// and breakout techniques care about; the rest are counted).
+fn cap_names(mask: u64) -> Vec<String> {
+    const CAPS: &[(u32, &str)] = &[
+        (0, "CHOWN"),
+        (1, "DAC_OVERRIDE"),
+        (2, "DAC_READ_SEARCH"),
+        (6, "SETGID"),
+        (7, "SETUID"),
+        (12, "NET_ADMIN"),
+        (13, "NET_RAW"),
+        (16, "SYS_MODULE"),
+        (17, "SYS_RAWIO"),
+        (19, "SYS_PTRACE"),
+        (21, "SYS_ADMIN"),
+        (22, "SYS_BOOT"),
+        (25, "SYS_TIME"),
+        (27, "MKNOD"),
+        (38, "PERFMON"),
+        (39, "BPF"),
+    ];
+    let mut out: Vec<String> = CAPS
+        .iter()
+        .filter(|(bit, _)| mask & (1u64 << bit) != 0)
+        .map(|(_, n)| n.to_string())
+        .collect();
+    let named: u64 = CAPS.iter().map(|(b, _)| 1u64 << b).sum();
+    let others = (mask & !named).count_ones();
+    if others > 0 {
+        out.push(format!("+{others} more"));
+    }
+    out
+}
+
+fn kernel_details(ev: &KernelEvent) -> (&'static str, serde_json::Value) {
+    let [a0, a1, a2] = ev.args;
+    let s1 = cstring_from_bytes(&ev.s1);
+    let s2 = cstring_from_bytes(&ev.s2);
+    let s3 = cstring_from_bytes(&ev.s3);
+    match ev.op {
+        KOP_SETNS => (
+            "setns",
+            json!({ "op": "setns", "namespaces": namespace_names(a1), "fd": a0 as i64 }),
+        ),
+        KOP_UNSHARE => (
+            "unshare",
+            json!({ "op": "unshare", "namespaces": namespace_names(a0) }),
+        ),
+        KOP_MOUNT => (
+            "mount",
+            json!({ "op": "mount", "source": s1, "target": s2, "fstype": s3, "flags": a0 }),
+        ),
+        KOP_PTRACE => (
+            "ptrace",
+            json!({ "op": "ptrace", "request": ptrace_request(a0), "target_pid": a1 as i64 }),
+        ),
+        KOP_BPF_PROG_LOAD => (
+            "bpf_prog_load",
+            json!({ "op": "bpf_prog_load", "prog_type": a0 }),
+        ),
+        KOP_INIT_MODULE => (
+            "init_module",
+            json!({ "op": "init_module", "size": a0, "params": s1 }),
+        ),
+        KOP_FINIT_MODULE => (
+            "finit_module",
+            json!({ "op": "finit_module", "params": s1, "fd": a0 as i64, "flags": a1 }),
+        ),
+        KOP_DELETE_MODULE => (
+            "delete_module",
+            json!({ "op": "delete_module", "module": s1 }),
+        ),
+        KOP_MEMFD_CREATE => (
+            "memfd_create",
+            json!({ "op": "memfd_create", "name": s1, "flags": a0 }),
+        ),
+        KOP_CAPSET => (
+            "capset",
+            json!({ "op": "capset", "effective": cap_names(a0), "permitted": cap_names(a1) }),
+        ),
+        KOP_RWX_MMAP => (
+            "rwx_mmap",
+            json!({ "op": "rwx_mmap", "prot": a0, "flags": a1, "length": a2 }),
+        ),
+        KOP_RWX_MPROTECT => (
+            "rwx_mprotect",
+            json!({ "op": "rwx_mprotect", "prot": a0, "length": a2 }),
+        ),
+        other => ("kernel", json!({ "op": format!("op-{other}") })),
     }
 }
 
@@ -627,7 +1092,80 @@ fn format_openat_flags(flags: i32) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::field_offset;
+    use super::*;
+
+    #[test]
+    fn trie_keys_mark_exact_and_prefix() {
+        let (k, f) = trie_key("/etc/shadow", Watch::Exact).unwrap();
+        assert_eq!({ k.prefix_len() }, 12 * 8);
+        assert_eq!(f, 0);
+        let (k, f) = trie_key("/root/.aws/", Watch::Under).unwrap();
+        assert_eq!({ k.prefix_len() }, 11 * 8);
+        assert_eq!(f, 0);
+        let (_, f) = trie_key("/etc/cron.d/", Watch::UnderWrites).unwrap();
+        assert_eq!(f, WATCH_WRITES_ONLY);
+        assert!(trie_key(&"a".repeat(200), Watch::Exact).is_none());
+        for (p, w) in SENSITIVE_PATHS {
+            assert!(trie_key(p, *w).is_some(), "{p}");
+            let dir = matches!(w, Watch::Under | Watch::UnderWrites);
+            assert_eq!(
+                p.ends_with('/'),
+                dir,
+                "{p}: directories end in / and only they"
+            );
+        }
+    }
+
+    #[test]
+    fn fileless_exec() {
+        assert!(is_fileless(Some(""), 0x1000));
+        assert!(is_fileless(Some("/proc/self/fd/3"), 0));
+        assert!(is_fileless(Some("/dev/fd/5"), 0));
+        assert!(!is_fileless(Some("/usr/bin/id"), 0));
+        assert!(!is_fileless(Some("x"), 0x1000));
+    }
+
+    fn priv_ev(op: u32, old: u32, ids: [u32; 3]) -> SetuidEvent {
+        SetuidEvent {
+            header: unsafe { std::mem::zeroed() },
+            op,
+            old_id: old,
+            ids,
+            _pad: 0,
+        }
+    }
+
+    #[test]
+    fn privilege_change_targets() {
+        let m = u32::MAX;
+        let (a, v) = privilege_change(&priv_ev(PRIV_SETUID, 1000, [0, m, m]));
+        assert_eq!(
+            (a, v["from_uid"].as_u64(), v["to_uid"].as_u64()),
+            ("setuid", Some(1000), Some(0))
+        );
+        let (_, v) = privilege_change(&priv_ev(PRIV_SETRESUID, 1000, [m, 0, m]));
+        assert_eq!(v["to_uid"], 0);
+        assert!(v["real"].is_null());
+        let (_, v) = privilege_change(&priv_ev(PRIV_SETREUID, 1000, [0, m, m]));
+        assert_eq!(v["to_uid"], 0);
+        let (a, v) = privilege_change(&priv_ev(PRIV_SETGID, 1000, [0, m, m]));
+        assert_eq!(a, "setgid");
+        assert_eq!(v["to_gid"], 0);
+        assert!(v.get("to_uid").is_none());
+    }
+
+    #[test]
+    fn kernel_detail_names() {
+        assert_eq!(
+            namespace_names(0x2000_0000 | 0x0002_0000),
+            vec!["mnt", "pid"]
+        );
+        assert_eq!(
+            cap_names((1 << 21) | (1 << 40)),
+            vec!["SYS_ADMIN".to_string(), "+1 more".to_string()]
+        );
+        assert_eq!(ptrace_request(16), "ATTACH");
+    }
 
     const FORK_72: &str = "name: sched_process_fork
 ID: 312
