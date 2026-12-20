@@ -220,6 +220,11 @@ async fn consume_loop(
     shipper: Shipper,
     mut identity: Identity,
 ) {
+    // The agent's own activity (shipping batches to the ingest, resolving
+    // its name, reading /proc) is not workload behaviour: reporting it
+    // makes the agent trip outbound-connection and DNS rules on itself.
+    let own = OwnProcess::detect();
+    let mut skipped_own: u64 = 0;
     loop {
         let mut guard = match async_fd.readable_mut().await {
             Ok(g) => g,
@@ -232,11 +237,99 @@ async fn consume_loop(
         let ring = guard.get_inner_mut();
         while let Some(entry) = ring.next() {
             match decode(&entry, &mut identity) {
+                Ok(ev) if own.matches(&ev) => {
+                    skipped_own += 1;
+                    if skipped_own == 1 {
+                        info!(
+                            pid = own.pid,
+                            container = own.container_id.as_deref().unwrap_or("-"),
+                            "not reporting the agent's own activity"
+                        );
+                    }
+                }
                 Ok(ev) => shipper.enqueue(ev).await,
                 Err(err) => warn!(error = ?err, bytes = entry.len(), "event decode failed"),
             }
         }
         guard.clear_ready();
+    }
+}
+
+/// How the agent recognises its own events.
+///
+/// The pid matches when the agent shares the kernel's root pid namespace
+/// (--pid=host / hostPID on a normal host). When the "host" namespace is
+/// itself nested (a container engine running inside a VM or another
+/// container), the kernel reports pids the agent cannot see, so events from
+/// the agent's own container are matched by container id as well. The agent
+/// container runs nothing but the agent.
+struct OwnProcess {
+    pid: i32,
+    container_id: Option<String>,
+}
+
+impl OwnProcess {
+    fn detect() -> Self {
+        let container_id = std::fs::read_to_string("/proc/self/cgroup")
+            .ok()
+            .and_then(|s| own_container_id(&s));
+        Self {
+            pid: std::process::id() as i32,
+            container_id,
+        }
+    }
+
+    fn matches(&self, ev: &IngestEvent) -> bool {
+        if ev.process.as_ref().and_then(|p| p.pid) == Some(self.pid) {
+            return true;
+        }
+        match (
+            &self.container_id,
+            ev.container.as_ref().and_then(|c| c.id.as_ref()),
+        ) {
+            (Some(own), Some(id)) => own == id,
+            _ => false,
+        }
+    }
+}
+
+/// The container id in the agent's own `/proc/self/cgroup`, if it runs in
+/// one. Every line is checked: cgroup v1 hosts list one line per hierarchy.
+fn own_container_id(cgroup_file: &str) -> Option<String> {
+    cgroup_file.lines().find_map(|line| {
+        let path = line.splitn(3, ':').nth(2)?;
+        match crate::workload::classify_cgroup(path) {
+            crate::workload::CgroupKind::Container { id, .. } => Some(id),
+            _ => None,
+        }
+    })
+}
+
+#[cfg(test)]
+mod own_process_tests {
+    use super::own_container_id;
+
+    const ID: &str = "4c3122c0907a423506faabf20111d458cb8c7adf339aaaee56c6b564c7f37b4a";
+
+    #[test]
+    fn finds_docker_systemd_scope() {
+        let f = format!("0::/system.slice/docker-{ID}.scope\n");
+        assert_eq!(own_container_id(&f).as_deref(), Some(ID));
+    }
+
+    #[test]
+    fn finds_cgroupfs_v1_line() {
+        let f = format!("12:pids:/docker/{ID}\n0::/\n");
+        assert_eq!(own_container_id(&f).as_deref(), Some(ID));
+    }
+
+    #[test]
+    fn none_on_host() {
+        assert_eq!(
+            own_container_id("0::/system.slice/softguard-agent.service\n"),
+            None
+        );
+        assert_eq!(own_container_id("0::/\n"), None);
     }
 }
 

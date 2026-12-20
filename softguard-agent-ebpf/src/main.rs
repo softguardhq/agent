@@ -133,8 +133,8 @@ pub fn sys_enter_execve(ctx: TracePointContext) -> u32 {
 /// constant index, so the verifier sees a known-size store per slot.
 ///
 /// Each slot is read via `bpf_probe_read_user_str_bytes` against
-/// `argv[N]`, the Nth user-pointer in the argument vector. A NULL
-/// pointer (or a read error) stops the loop early.
+/// `argv[N]`, the Nth user-pointer in the argument vector. The first NULL
+/// pointer (or a read error) ends the walk; later slots stay empty.
 fn try_execve(ctx: TracePointContext) -> Result<u32, i64> {
     let filename_ptr: *const u8 = unsafe { ctx.read_at(16)? };
     let argv_ptr: *const *const u8 = unsafe { ctx.read_at(24)? };
@@ -159,20 +159,30 @@ fn try_execve(ctx: TracePointContext) -> Result<u32, i64> {
         // Unrolled slot reads. The macro expands to N constant-index
         // statements — every write into args_slots[I] uses an immediate
         // offset, which is what the verifier requires.
+        //
+        // The NULL that ends argv must stop the walk: on a process's
+        // initial stack the envp array follows it directly, so reading on
+        // would capture environment variables (which often hold secrets)
+        // as if they were arguments.
         let mut count: u32 = 0;
+        let mut ended = false;
         macro_rules! read_slot {
             ($i:expr) => {{
-                let elem_ptr: *const *const u8 = argv_ptr.add($i);
-                let user_ptr: *const u8 = match bpf_probe_read_user(elem_ptr) {
-                    Ok(p) => p,
-                    Err(_) => core::ptr::null(),
-                };
-                if !user_ptr.is_null() {
-                    let _ = bpf_probe_read_user_str_bytes(
-                        user_ptr,
-                        &mut (&mut (*ev).args_slots[$i])[..],
-                    );
-                    count = $i as u32 + 1;
+                if !ended {
+                    let elem_ptr: *const *const u8 = argv_ptr.add($i);
+                    let user_ptr: *const u8 = match bpf_probe_read_user(elem_ptr) {
+                        Ok(p) => p,
+                        Err(_) => core::ptr::null(),
+                    };
+                    if user_ptr.is_null() {
+                        ended = true;
+                    } else {
+                        let _ = bpf_probe_read_user_str_bytes(
+                            user_ptr,
+                            &mut (&mut (*ev).args_slots[$i])[..],
+                        );
+                        count = $i as u32 + 1;
+                    }
                 }
             }};
         }
