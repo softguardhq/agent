@@ -76,6 +76,11 @@ static CONFIG: Array<u32> = Array::with_max_entries(CFG_MAX, 0);
 #[map(name = "EXEC_STASH")]
 static EXEC_STASH: LruHashMap<u32, ExecveEvent> = LruHashMap::with_max_entries(2048, 0);
 
+// uid/gid changes waiting for their syscall to return, by thread id. Only
+// calls that succeed are reported: a refused setuid(0) changes nothing.
+#[map(name = "PRIV_STASH")]
+static PRIV_STASH: LruHashMap<u32, SetuidEvent> = LruHashMap::with_max_entries(4096, 0);
+
 // Per-CPU scratch for building an ExecveEvent (too big for the stack).
 #[map(name = "EXEC_SCRATCH")]
 static EXEC_SCRATCH: PerCpuArray<ExecveEvent> = PerCpuArray::with_max_entries(1, 0);
@@ -594,56 +599,59 @@ fn emit_priv(ctx: &TracePointContext, op: u32, nargs: usize, gid: bool) -> u32 {
         ids[2] = arg::<u64>(ctx, 2).unwrap_or(u64::MAX) as u32;
     }
     let header = fill_header(ctx, KIND_SETUID);
-    let mut entry = match EVENTS.reserve::<SetuidEvent>(0) {
-        Some(e) => e,
-        None => {
-            dropped(KIND_SETUID);
-            return 1;
-        }
+    let ev = SetuidEvent {
+        header,
+        op,
+        old_id: if gid { header.gid } else { header.uid },
+        ids,
+        _pad: 0,
     };
-    unsafe {
-        let ev = entry.as_mut_ptr();
-        (*ev).header = header;
-        (*ev).op = op;
-        (*ev).old_id = if gid { header.gid } else { header.uid };
-        (*ev).ids = ids;
-        (*ev)._pad = 0;
-    }
-    entry.submit(0);
+    let _ = PRIV_STASH.insert(&tid(), &ev, 0);
     0
 }
 
-#[tracepoint]
-pub fn sys_enter_setuid(ctx: TracePointContext) -> u32 {
-    emit_priv(&ctx, PRIV_SETUID, 1, false)
+/// Report the stashed uid/gid change if the syscall returned 0.
+/// setfsuid/setfsgid return the previous id whether or not they changed
+/// anything, so those are always reported (`any_ret`).
+fn priv_exit(ctx: &TracePointContext, any_ret: bool) -> u32 {
+    let ret: i64 = match unsafe { ctx.read_at(16) } {
+        Ok(v) => v,
+        Err(_) => return 1,
+    };
+    let t = tid();
+    if ret == 0 || any_ret {
+        if let Some(ev) = unsafe { PRIV_STASH.get(&t) } {
+            if EVENTS.output(ev, 0).is_err() {
+                dropped(KIND_SETUID);
+            }
+        }
+    }
+    let _ = PRIV_STASH.remove(&t);
+    0
 }
-#[tracepoint]
-pub fn sys_enter_setreuid(ctx: TracePointContext) -> u32 {
-    emit_priv(&ctx, PRIV_SETREUID, 2, false)
+
+macro_rules! priv_hooks {
+    ($($enter:ident, $exit:ident, $op:expr, $n:expr, $gid:expr, $any:expr;)*) => {$(
+        #[tracepoint]
+        pub fn $enter(ctx: TracePointContext) -> u32 {
+            emit_priv(&ctx, $op, $n, $gid)
+        }
+        #[tracepoint]
+        pub fn $exit(ctx: TracePointContext) -> u32 {
+            priv_exit(&ctx, $any)
+        }
+    )*};
 }
-#[tracepoint]
-pub fn sys_enter_setresuid(ctx: TracePointContext) -> u32 {
-    emit_priv(&ctx, PRIV_SETRESUID, 3, false)
-}
-#[tracepoint]
-pub fn sys_enter_setfsuid(ctx: TracePointContext) -> u32 {
-    emit_priv(&ctx, PRIV_SETFSUID, 1, false)
-}
-#[tracepoint]
-pub fn sys_enter_setgid(ctx: TracePointContext) -> u32 {
-    emit_priv(&ctx, PRIV_SETGID, 1, true)
-}
-#[tracepoint]
-pub fn sys_enter_setregid(ctx: TracePointContext) -> u32 {
-    emit_priv(&ctx, PRIV_SETREGID, 2, true)
-}
-#[tracepoint]
-pub fn sys_enter_setresgid(ctx: TracePointContext) -> u32 {
-    emit_priv(&ctx, PRIV_SETRESGID, 3, true)
-}
-#[tracepoint]
-pub fn sys_enter_setfsgid(ctx: TracePointContext) -> u32 {
-    emit_priv(&ctx, PRIV_SETFSGID, 1, true)
+
+priv_hooks! {
+    sys_enter_setuid, sys_exit_setuid, PRIV_SETUID, 1, false, false;
+    sys_enter_setreuid, sys_exit_setreuid, PRIV_SETREUID, 2, false, false;
+    sys_enter_setresuid, sys_exit_setresuid, PRIV_SETRESUID, 3, false, false;
+    sys_enter_setfsuid, sys_exit_setfsuid, PRIV_SETFSUID, 1, false, true;
+    sys_enter_setgid, sys_exit_setgid, PRIV_SETGID, 1, true, false;
+    sys_enter_setregid, sys_exit_setregid, PRIV_SETREGID, 2, true, false;
+    sys_enter_setresgid, sys_exit_setresgid, PRIV_SETRESGID, 3, true, false;
+    sys_enter_setfsgid, sys_exit_setfsgid, PRIV_SETFSGID, 1, true, true;
 }
 
 // ---------------------------------------------------------------------------
