@@ -256,15 +256,29 @@ impl<S: ProcSource> Lineage<S> {
         } else {
             None
         };
+        // runc's init stages (runc:[0:PARENT], [1:CHILD], [2:INIT]) set up a
+        // container and then exec its entrypoint in the same process. When
+        // the table first read this pid from /proc after that exec, the entry
+        // names the entrypoint, but the kernel says the event came from runc
+        // before it. Trust the kernel's name and drop the image details that
+        // belong to the later program.
+        let runc_stage = k
+            .comm
+            .as_deref()
+            .filter(|c| c.starts_with("runc:[") && p.name.as_deref() != Some(*c));
+        let (name, binary, args) = match runc_stage {
+            Some(c) => (Some(c.to_string()), None, None),
+            None => (p.name, p.binary, p.args),
+        };
         Resolved {
             exec_id,
             parent_exec_id,
             ppid: (p.ppid != 0).then_some(p.ppid),
             start_time: self.boot_epoch
                 + chrono::Duration::nanoseconds((p.start_ticks * self.tick_ns) as i64),
-            name: p.name,
-            binary: p.binary,
-            args: p.args,
+            name,
+            binary,
+            args,
             ancestry,
         }
     }
@@ -530,6 +544,36 @@ mod tests {
         assert_eq!(r.name.as_deref(), Some("sh"));
         let chain: Vec<u32> = r.ancestry.unwrap().iter().map(|a| a.pid).collect();
         assert_eq!(chain, vec![950, 900, 500, 1]);
+    }
+
+    #[test]
+    fn runc_init_events_are_not_named_after_the_entrypoint() {
+        let fake = FakeProc::default();
+        host(&fake);
+        let mut t = table(&fake);
+        t.seed();
+        // By the time the table reads pid 950 from /proc it already runs the
+        // entrypoint (java); the event itself came from runc's init stage.
+        let k = KernelView {
+            tgid: 950,
+            ppid: 900,
+            start_ns: 4_010 * TICK,
+            parent_start_ns: 4_000 * TICK,
+            comm: Some("runc:[2:INIT]".into()),
+        };
+        let r = t.resolve(&k);
+        assert_eq!(r.name.as_deref(), Some("runc:[2:INIT]"));
+        assert_eq!(r.binary, None);
+        assert_eq!(r.args, None);
+        // Later events from the same process, now the entrypoint, keep the
+        // entry's details.
+        let later = KernelView {
+            comm: Some("java".into()),
+            ..k
+        };
+        let r = t.resolve(&later);
+        assert_eq!(r.name.as_deref(), Some("java"));
+        assert!(r.binary.is_some());
     }
 
     #[test]
