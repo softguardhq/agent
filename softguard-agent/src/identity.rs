@@ -10,6 +10,7 @@ use softguard_agent_common::EventHeader;
 use crate::config::Config;
 use crate::cri::CriEnricher;
 use crate::docker::DockerClient;
+use crate::drift::Drift;
 use crate::lineage::{KernelView, Lineage, ProcFs};
 use crate::ocsf::{cstring_from_bytes, ContainerCtx, ProcessCtx};
 use crate::workload::{
@@ -33,6 +34,7 @@ pub struct Identity {
     pub lineage: Lineage<ProcFs>,
     cgroups: CgroupResolver,
     docker: DockerClient,
+    drift: Drift,
     cri: Arc<CriEnricher>,
     host: String,
     cluster: Option<String>,
@@ -50,10 +52,23 @@ impl Identity {
             ),
             cgroups: CgroupResolver::new(config.cgroup_root.clone()),
             docker: DockerClient::new(config.docker_socket.clone()),
+            drift: Drift::new("/proc", "/proc/1/root", config.cgroup_root.clone()),
             cri,
             host: config.agent_name.clone(),
             cluster: config.cluster_name.clone(),
         }
+    }
+
+    /// Whether a container process's freshly exec'd program is outside its
+    /// image (see `drift`).
+    pub fn drift(
+        &mut self,
+        h: &EventHeader,
+        container_id: &str,
+        filename: Option<&str>,
+    ) -> Option<bool> {
+        let cgroup = self.cgroups.resolve(h.cgroup_id, h.tgid)?;
+        self.drift.check(h.tgid, container_id, &cgroup, filename)
     }
 
     pub fn on_exit(&mut self, tgid: u32) {
@@ -100,6 +115,7 @@ impl Identity {
             start_time: Some(r.start_time),
             ancestry: r.ancestry,
             fileless: None,
+            drift: None,
         };
 
         let kind = self

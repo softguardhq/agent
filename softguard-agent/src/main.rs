@@ -16,6 +16,7 @@ mod config;
 mod cri;
 mod dns;
 mod docker;
+mod drift;
 mod enroll;
 mod lineage;
 mod ocsf;

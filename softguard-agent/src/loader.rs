@@ -672,7 +672,7 @@ fn decode(bytes: &[u8], identity: &mut Identity) -> Result<IngestEvent> {
             let filename = cstring_from_bytes(&ev.filename);
             let fileless = is_fileless(filename.as_deref(), ev.flags);
             let exec = Exec {
-                binary: filename,
+                binary: filename.clone(),
                 args: assemble_argv(&ev),
             };
             let mut out = base_event(
@@ -691,6 +691,11 @@ fn decode(bytes: &[u8], identity: &mut Identity) -> Result<IngestEvent> {
             if fileless {
                 if let Some(p) = out.process.as_mut() {
                     p.fileless = Some(true);
+                }
+            } else if let Some(cid) = out.container.as_ref().and_then(|c| c.id.clone()) {
+                let drift = identity.drift(&ev.header, &cid, filename.as_deref());
+                if let Some(p) = out.process.as_mut() {
+                    p.drift = drift.filter(|d| *d);
                 }
             }
             Ok(out)
