@@ -40,7 +40,7 @@ SoftGuard ingest endpoint.
 
    ```bash
    helm install softguard-agent oci://ghcr.io/softguardhq/charts/softguard-agent \
-     --version 0.3.2 \
+     --version 0.4.0 \
      --namespace softguard-system \
      -f values.yaml
    ```

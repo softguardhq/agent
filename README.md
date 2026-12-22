@@ -54,7 +54,7 @@ See the [Helm chart README](./helm/softguard-agent/README.md). In short:
 
 ```bash
 helm install softguard-agent oci://ghcr.io/softguardhq/charts/softguard-agent \
-  --version 0.3.2 --namespace softguard-system --create-namespace -f values.yaml
+  --version 0.4.0 --namespace softguard-system --create-namespace -f values.yaml
 ```
 
 ### Docker
@@ -74,7 +74,7 @@ docker run -d --name softguard-agent --restart unless-stopped \
   -e SOFTGUARD_TENANT_ID="<tenant-id>" \
   -e SOFTGUARD_ENROLLMENT_TOKEN="<enrollment-token>" \
   -e SOFTGUARD_INGEST_BEARER="unused" \
-  ghcr.io/softguardhq/agent:0.3.2
+  ghcr.io/softguardhq/agent:0.4.0
 ```
 
 The `softguard-state` volume keeps the agent's certificate, so restarts
@@ -95,7 +95,7 @@ Copy the binary and its eBPF program out of the image, then install the
 unit file from [`systemd/`](./systemd):
 
 ```bash
-docker create --name softguard-extract ghcr.io/softguardhq/agent:0.3.2
+docker create --name softguard-extract ghcr.io/softguardhq/agent:0.4.0
 sudo docker cp softguard-extract:/usr/local/bin/softguard-agent /usr/local/bin/
 sudo mkdir -p /usr/lib/softguard-agent
 sudo docker cp softguard-extract:/usr/lib/softguard-agent/. /usr/lib/softguard-agent/
