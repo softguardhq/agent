@@ -84,6 +84,9 @@ pub struct ProcessCtx {
     /// Exec of a file descriptor or memfd rather than a path on disk.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fileless: Option<bool>,
+    /// The program is in the container's writable layer, not its image.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drift: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Default)]
