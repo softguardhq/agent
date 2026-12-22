@@ -14,6 +14,11 @@
 //! Programs on volumes and bind mounts are not in the overlay at all and are
 //! never reported as drift.
 //!
+//! Changing only a file's owner or mode (entrypoints that `chown -R` their
+//! install directory) also copies it into the writable layer. overlayfs
+//! keeps the size and modification time when it copies a file up, so a file
+//! whose size and mtime match the image's copy is treated as unchanged.
+//!
 //! The kernel reports pids from the root pid namespace. When the agent's
 //! `/proc` is in a nested one (no `--pid=host`, or a nested VM), those pids
 //! name other processes or none, so a pid is only used after checking it
@@ -28,14 +33,21 @@ use std::time::{Duration, Instant};
 const CACHE_TTL: Duration = Duration::from_secs(600);
 const CACHE_MAX: usize = 4096;
 
+/// The writable layer and the image layers of a container's root.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Overlay {
+    pub upper: PathBuf,
+    pub lower: Vec<PathBuf>,
+}
+
 pub struct Drift {
     proc_root: PathBuf,
     host_root: PathBuf,
     cgroup_root: PathBuf,
-    /// Writable layer per container id. Misses are not cached: a
+    /// Root overlay per container id. Misses are not cached: a
     /// container's first process (the runtime's init) runs before its root
     /// is switched to the overlay.
-    upper: HashMap<String, (PathBuf, Instant)>,
+    upper: HashMap<String, (Overlay, Instant)>,
 }
 
 impl Drift {
@@ -63,8 +75,8 @@ impl Drift {
         filename: Option<&str>,
     ) -> Option<bool> {
         let own = self.pid_in_cgroup(pid, cgroup);
-        let Some(upper) = self.upper_dir(own.then_some(pid), container_id, cgroup) else {
-            tracing::debug!(pid, container_id, own, "drift: no overlay root");
+        let Some(ov) = self.overlay(own.then_some(pid), container_id, cgroup) else {
+            tracing::trace!(pid, container_id, own, "drift: no overlay root");
             return None;
         };
         let exe = own
@@ -74,18 +86,36 @@ impl Drift {
             .or_else(|| filename.filter(|f| f.starts_with('/')).map(str::to_string))?;
         // The program was deleted after it started: it is not in the image
         // any more either way (droppers delete themselves).
+        // The runtime's init and other fileless programs run from a memfd;
+        // the fileless flag reports those.
+        if exe.starts_with("/memfd:") {
+            return None;
+        }
         if exe.ends_with(" (deleted)") {
             return Some(true);
         }
         if exe.contains("/../") || exe.contains("/./") {
             return None;
         }
-        let in_upper =
-            join_abs(&self.host_root, &upper).and_then(|u| join_abs(&u, Path::new(&exe)));
-        let drift = in_upper
-            .as_ref()
-            .is_some_and(|p| p.symlink_metadata().is_ok());
-        tracing::debug!(pid, %exe, drift, "drift: checked");
+        let exe = Path::new(&exe);
+        let in_layer = |layer: &Path| {
+            join_abs(&self.host_root, layer)
+                .and_then(|l| join_abs(&l, exe))
+                .and_then(|p| p.symlink_metadata().ok())
+        };
+        let Some(upper) = in_layer(&ov.upper) else {
+            tracing::trace!(pid, exe = %exe.display(), "drift: from the image");
+            return Some(false);
+        };
+        // The topmost image layer holding the path is the copy that was
+        // copied up; an unchanged size and mtime mean only metadata changed.
+        let copied_up = ov
+            .lower
+            .iter()
+            .find_map(|l| in_layer(l))
+            .is_some_and(|img| same_content_stamp(&upper, &img));
+        let drift = !copied_up;
+        tracing::trace!(pid, exe = %exe.display(), drift, copied_up, "drift: checked");
         Some(drift)
     }
 
@@ -97,7 +127,7 @@ impl Drift {
             .is_some_and(|p| p == cgroup)
     }
 
-    fn upper_dir(&mut self, pid: Option<u32>, container_id: &str, cgroup: &str) -> Option<PathBuf> {
+    fn overlay(&mut self, pid: Option<u32>, container_id: &str, cgroup: &str) -> Option<Overlay> {
         if let Some((u, at)) = self.upper.get(container_id) {
             if at.elapsed() < CACHE_TTL {
                 return Some(u.clone());
@@ -115,7 +145,7 @@ impl Drift {
         let u = candidates.into_iter().find_map(|p: u32| {
             let m = std::fs::read_to_string(self.proc_root.join(p.to_string()).join("mountinfo"))
                 .ok()?;
-            root_upper_dir(&m)
+            root_overlay(&m)
         })?;
         if self.upper.len() >= CACHE_MAX {
             self.upper.retain(|_, (_, at)| at.elapsed() < CACHE_TTL);
@@ -132,10 +162,21 @@ fn join_abs(base: &Path, p: &Path) -> Option<PathBuf> {
     Some(base.join(rel))
 }
 
-/// The `upperdir=` of the overlay mounted at `/`, from a mountinfo file.
+/// Same size and modification time (to the nanosecond).
+fn same_content_stamp(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.is_file()
+        && b.is_file()
+        && a.len() == b.len()
+        && a.mtime() == b.mtime()
+        && a.mtime_nsec() == b.mtime_nsec()
+}
+
+/// The layers of the overlay mounted at `/`, from a mountinfo file. Lower
+/// layers are listed top first, as overlayfs searches them.
 ///
 /// Line format: `id parent major:minor root mountpoint options [optional...] - fstype source superoptions`.
-pub fn root_upper_dir(mountinfo: &str) -> Option<PathBuf> {
+pub fn root_overlay(mountinfo: &str) -> Option<Overlay> {
     mountinfo.lines().rev().find_map(|line| {
         let (pre, post) = line.split_once(" - ")?;
         let mut f = pre.split(' ');
@@ -148,9 +189,21 @@ pub fn root_upper_dir(mountinfo: &str) -> Option<PathBuf> {
             return None;
         }
         let opts = p.nth(1)?;
-        opts.split(',')
+        let upper = opts
+            .split(',')
             .find_map(|o| o.strip_prefix("upperdir="))
-            .map(|u| PathBuf::from(unescape(u)))
+            .map(|u| PathBuf::from(unescape(u)))?;
+        let lower = opts
+            .split(',')
+            .find_map(|o| o.strip_prefix("lowerdir="))
+            .map(|l| {
+                l.split(':')
+                    .filter(|x| !x.is_empty())
+                    .map(|x| PathBuf::from(unescape(x)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(Overlay { upper, lower })
     })
 }
 
@@ -188,20 +241,23 @@ mod tests {
     #[test]
     fn finds_the_root_overlay_upper_dir() {
         assert_eq!(
-            root_upper_dir(CONTAINERD),
-            Some(PathBuf::from("/var/lib/containerd/x/snapshots/7793/fs"))
+            root_overlay(CONTAINERD),
+            Some(Overlay {
+                upper: PathBuf::from("/var/lib/containerd/x/snapshots/7793/fs"),
+                lower: vec![
+                    PathBuf::from("/var/lib/containerd/x/snapshots/1/fs"),
+                    PathBuf::from("/var/lib/containerd/x/snapshots/2/fs"),
+                ],
+            })
         );
         // Optional fields before the separator.
         let docker = "500 400 0:60 / / rw,relatime master:1 shared:2 - overlay overlay rw,lowerdir=/l,upperdir=/var/lib/docker/overlay2/ab\\040c/diff,workdir=/w\n";
         assert_eq!(
-            root_upper_dir(docker),
+            root_overlay(docker).map(|o| o.upper),
             Some(PathBuf::from("/var/lib/docker/overlay2/ab c/diff"))
         );
         // A host process: root is ext4, no drift possible.
-        assert_eq!(
-            root_upper_dir("25 1 8:1 / / rw - ext4 /dev/sda1 rw\n"),
-            None
-        );
+        assert_eq!(root_overlay("25 1 8:1 / / rw - ext4 /dev/sda1 rw\n"), None);
     }
 
     #[test]
@@ -232,6 +288,42 @@ mod tests {
         assert_eq!(d.check(4242, "c1", cg, Some("/usr/bin/curl")), Some(false));
         assert_eq!(d.check(4242, "c1", cg, Some("curl")), None);
         assert_eq!(d.check(4242, "c1", cg, Some("/tmp/../tmp/x")), None);
+        assert_eq!(
+            d.check(
+                4242,
+                "c1",
+                cg,
+                Some("/memfd:runc_cloned:/proc/self/exe (deleted)")
+            ),
+            None
+        );
+
+        // An image file whose owner changed is copied up unchanged: same
+        // size and mtime as the image's copy. Rewritten, it is drift.
+        std::fs::create_dir_all(host.join("l/opt/app/bin")).unwrap();
+        std::fs::create_dir_all(host.join("snap/9/fs/opt/app/bin")).unwrap();
+        let img = host.join("l/opt/app/bin/tool");
+        let up = host.join("snap/9/fs/opt/app/bin/tool");
+        std::fs::write(&img, b"original").unwrap();
+        std::fs::copy(&img, &up).unwrap();
+        let t = std::fs::metadata(&img).unwrap().modified().unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&up)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+        let mut d = Drift::new(&proc_root, &host, &cg_root);
+        assert_eq!(
+            d.check(4242, "c1", cg, Some("/opt/app/bin/tool")),
+            Some(false)
+        );
+        std::fs::write(&up, b"replaced").unwrap();
+        let mut d = Drift::new(&proc_root, &host, &cg_root);
+        assert_eq!(
+            d.check(4242, "c1", cg, Some("/opt/app/bin/tool")),
+            Some(true)
+        );
 
         // Nested pid namespace: the kernel's pid (77) is not in this /proc,
         // but the cgroup lists a member (4242) whose mount table is readable.
